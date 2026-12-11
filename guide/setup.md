@@ -13,12 +13,12 @@ to any other site.
 | --- | --- | --- |
 | agdev core and installer | https://github.com/iwaag/agdev | `f46fcf7` |
 | summoner (the installer's bootstrap pin) | https://github.com/iwaag/pj-summoner | `42582c0` |
-| public catalog (projects and pins) | https://github.com/iwaag/mycatalog | `b1b100e` |
+| public catalog (projects and pins) | https://github.com/iwaag/mycatalog | `b8f26b4` |
 | conversation page with notices (お知らせ) | https://github.com/iwaag/pj-aghangout | `430ab56` |
-| conversation partner of aghangout (required), with its orchestration cards | https://github.com/iwaag/pj-ponderer | `e1800a9` |
+| conversation partner of aghangout and the guild intake (required), with its orchestration cards | https://github.com/iwaag/pj-ponderer | `a7e56fc` |
 | notices service (`schedule`) | https://github.com/iwaag/pj-signaller | `ef33ea3` |
 | recovery and coordination (required) | https://github.com/iwaag/pj-warden | `58ae553` |
-| guild participant (this project) | https://github.com/iwaag/pj-agguild | `d17a091` (the catalog's pin; this guide may be newer) |
+| guild participant (this project) | https://github.com/iwaag/pj-agguild | `9213461` (the catalog's pin; this guide may be newer) |
 
 A newer head of any of these should also work. If something is missing at these revisions, tell the guild in
 the channel or tell the person who invited you.
@@ -201,10 +201,10 @@ requests and pending posts are kept: the service upgrades them on start.
    (fast-forward only; your history is kept):
 
    ```sh
-   $W summon acquire https://github.com/iwaag/pj-agguild <agguild revision> --dry-run   # read what it will do
-   $W summon acquire https://github.com/iwaag/pj-agguild <agguild revision>
-   $W summon acquire https://github.com/iwaag/pj-ponderer <ponderer revision> --dry-run
-   $W summon acquire https://github.com/iwaag/pj-ponderer <ponderer revision>
+   $W summon acquire https://github.com/iwaag/pj-agguild 9213461 --dry-run   # read what it will do
+   $W summon acquire https://github.com/iwaag/pj-agguild 9213461
+   $W summon acquire https://github.com/iwaag/pj-ponderer a7e56fc --dry-run
+   $W summon acquire https://github.com/iwaag/pj-ponderer a7e56fc
    ```
 
    If a dry run says your copy has commits the public one lacks (runs your site made), ask your agent to merge
