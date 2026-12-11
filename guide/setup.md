@@ -12,10 +12,10 @@ to any other site.
 | What | Repository | Revision |
 | --- | --- | --- |
 | agdev core and installer | https://github.com/iwaag/agdev | `f46fcf7` |
-| summoner (the installer's bootstrap pin) | https://github.com/iwaag/pj-summoner | `42582c0` |
-| public catalog (projects and pins) | https://github.com/iwaag/mycatalog | `b8f26b4` |
+| summoner (the installer's bootstrap pin; `17eff2e` adds `create`, which the guild intake uses for a new project) | https://github.com/iwaag/pj-summoner | `42582c0`, then `17eff2e` |
+| public catalog (projects and pins) | https://github.com/iwaag/mycatalog | `737bcc8` |
 | conversation page with notices (お知らせ) | https://github.com/iwaag/pj-aghangout | `430ab56` |
-| conversation partner of aghangout and the guild intake (required), with its orchestration cards | https://github.com/iwaag/pj-ponderer | `a7e56fc` |
+| conversation partner of aghangout and the guild intake (required), with its orchestration cards | https://github.com/iwaag/pj-ponderer | `6914f9b` |
 | notices service (`schedule`) | https://github.com/iwaag/pj-signaller | `ef33ea3` |
 | recovery and coordination (required) | https://github.com/iwaag/pj-warden | `58ae553` |
 | guild participant (this project) | https://github.com/iwaag/pj-agguild | `9213461` (the catalog's pin; this guide may be newer) |
@@ -197,20 +197,24 @@ request, offers and selection, closing, owner commands, reports with files and a
 A site that joined with the P1 guide (agguild `d17a091` or `afaf87d`) updates in place. Its ledger, open
 requests and pending posts are kept: the service upgrades them on start.
 
-1. **Projects.** Bring agguild and ponderer to the revisions above. Each moves your site's copy forward
+1. **Projects.** Bring agguild, ponderer and summoner to the revisions above (summoner's `create` lets the intake
+   make a new project you approve; without it the intake still answers and asks your enabled workflows). Each moves your site's copy forward
    (fast-forward only; your history is kept):
 
    ```sh
    $W summon acquire https://github.com/iwaag/pj-agguild 9213461 --dry-run   # read what it will do
    $W summon acquire https://github.com/iwaag/pj-agguild 9213461
-   $W summon acquire https://github.com/iwaag/pj-ponderer a7e56fc --dry-run
-   $W summon acquire https://github.com/iwaag/pj-ponderer a7e56fc
+   $W summon acquire https://github.com/iwaag/pj-ponderer 6914f9b --dry-run
+   $W summon acquire https://github.com/iwaag/pj-ponderer 6914f9b
+   $W summon acquire https://github.com/iwaag/pj-summoner 17eff2e --dry-run
+   $W summon acquire https://github.com/iwaag/pj-summoner 17eff2e
    ```
 
    If a dry run says your copy has commits the public one lacks (runs your site made), ask your agent to merge
    the public revision into your copy's `main` instead and push it to your Gitea; nothing else depends on how.
    The `agguild/guild` service restarts on the new main by itself.
-   **Check:** `$W services --project agguild` shows the new commit; `$W workflows ponderer` lists `guild-intake`.
+   **Check:** `$W services --project agguild` shows the new commit; `$W workflows ponderer` lists `guild-intake`
+   as ready; `$W workflows summoner` lists `create`.
 2. **Submitters.** Step 3 again (adds `ponderer/guild-intake`).
 3. **Slack app scopes.** In https://api.slack.com/apps → your app → **App Manifest**, add `files:write` and
    `files:read` under `oauth_config.scopes.bot` (as in [the manifest](../slack/manifest.template.yaml)) and save.
