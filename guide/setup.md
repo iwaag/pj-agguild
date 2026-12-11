@@ -11,8 +11,8 @@ to any other site.
 
 | What | Repository | Revision |
 | --- | --- | --- |
-| agdev core and installer | https://github.com/iwaag/agdev | `f46fcf7` |
-| summoner (the installer's bootstrap pin; `17eff2e` adds `create`, which the guild intake uses for a new project) | https://github.com/iwaag/pj-summoner | `42582c0`, then `17eff2e` |
+| agdev core and installer | https://github.com/iwaag/agdev | `e95489b` |
+| summoner (the installer's bootstrap pin; it has `create`, which the guild intake uses for a new project) | https://github.com/iwaag/pj-summoner | `17eff2e` |
 | public catalog (projects and pins) | https://github.com/iwaag/mycatalog | `cdcdfce` |
 | conversation page with notices (お知らせ) | https://github.com/iwaag/pj-aghangout | `430ab56` |
 | conversation partner of aghangout and the guild intake (required), with its orchestration cards | https://github.com/iwaag/pj-ponderer | `b70e633` |
@@ -34,11 +34,12 @@ the channel or tell the person who invited you.
 
 ## 1. Install agdev from GitHub
 
-Follow [the core's install guide](https://github.com/iwaag/agdev/blob/f46fcf7/docs/install.md#from-github-on-a-new-linux-host)
+Follow [the core's install guide](https://github.com/iwaag/agdev/blob/e95489b/docs/install.md#from-github-on-a-new-linux-host)
 up to and including `bootstrap-projects`. That covers host preparation, `instance.toml`, the `agdevctl`
 steps, the model login as the core account, and the summoner's arrival.
 
 **Check:** `$A status` lists every service as running, and `$W summon status` shows project `summoner`.
+`$W workflows summoner` lists `create`.
 
 The commands below use two shorthands from that guide, with your root in place of `/srv/agdev`:
 
