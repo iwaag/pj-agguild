@@ -1,0 +1,35 @@
+# Slack app manifest for one site's guild participant (pj-agguild).
+# Each site registers its own app from this template in the guild's shared workspace:
+#   https://api.slack.com/apps → Create New App → From a manifest → pick the workspace → paste this.
+# Replace <SITE> with your site name (the same name you enter on the service's Settings page).
+# Socket Mode: the site connects outward to Slack; no public request URL, no inbound port.
+_metadata:
+  major_version: 2
+  minor_version: 1
+display_information:
+  name: agguild <SITE>
+  description: Guild participant of the agdev site <SITE> (posts requests, offers and reports in the guild channel).
+  background_color: "#2b3a55"
+features:
+  bot_user:
+    display_name: agguild-<SITE>
+    always_online: true
+oauth_config:
+  scopes:
+    bot:
+      - chat:write          # requests, offers, acceptances, reports, acknowledgements in the guild channel
+      - channels:history    # message.channels events; history and thread replies to reconcile after a reconnect
+      - groups:history      # the same for a private guild channel
+      - channels:read       # which channels the bot was invited to (Settings)
+      - groups:read         # the same for private channels
+      - users:read          # show the requester's name instead of a user id
+settings:
+  event_subscriptions:
+    bot_events:
+      - message.channels
+      - message.groups
+  interactivity:
+    is_enabled: false
+  org_deploy_enabled: false
+  socket_mode_enabled: true
+  token_rotation_enabled: false

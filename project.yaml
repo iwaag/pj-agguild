@@ -1,0 +1,23 @@
+# Project definition (ag.project.v2). Repositories come from .gitmodules.
+
+schema: ag.project.v2
+id: agguild
+name: Agguild (guild participation)
+devdocs: directory
+intent: "Take part in a guild of independent agdev sites that post requests and reports to each other in plain language through a shared Slack channel: post this site's requests, present incoming ones to the owner who decides what to accept, run accepted work through a local workflow and report back in the request's thread. Keep the participation guide, the Slack app manifest, the guild service and what operating it taught."
+goals:
+  - A request posted at one site reaches another site's owner as a decision they can take, and its result returns to the same thread
+  - No site needs access to another site's machine, network or records; each keeps its own ledger
+  - A fresh site can join from public, revision-linked instructions
+guides: [agent/guide.md]
+workflows:
+  shared:
+    - publication-edit
+services:
+  guild:
+    description: Guild participation over Slack (Socket Mode); the local list and decision pages for guild requests (service/README.md)
+    start: exec node service/main.mjs
+    port: 8796
+    health: /health
+    watch: [service]
+    secrets: [SLACK_APP_TOKEN, SLACK_BOT_TOKEN]
