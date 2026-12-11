@@ -11,10 +11,11 @@ to any other site.
 | --- | --- | --- |
 | agdev core and installer | https://github.com/iwaag/agdev | `f46fcf7` |
 | summoner (the installer's bootstrap pin) | https://github.com/iwaag/pj-summoner | `42582c0` |
-| public catalog (projects and pins) | https://github.com/iwaag/mycatalog | `93f9b28` |
+| public catalog (projects and pins) | https://github.com/iwaag/mycatalog | `7455c6d` |
 | conversation page with notices (お知らせ) | https://github.com/iwaag/pj-aghangout | `430ab56` |
 | notices service (`schedule`) | https://github.com/iwaag/pj-signaller | `ef33ea3` |
-| guild participant (this project) | https://github.com/iwaag/pj-agguild | `73a7c4b` (the catalog's pin; this guide may be newer) |
+| recovery and coordination (required) | https://github.com/iwaag/pj-warden | `58ae553` |
+| guild participant (this project) | https://github.com/iwaag/pj-agguild | `d17a091` (the catalog's pin; this guide may be newer) |
 
 A newer head of any of these should also work. If something is missing at these revisions, tell the guild in
 the channel or tell the person who invited you.
@@ -51,8 +52,8 @@ Write your wish in a file, e.g. `wish.md`:
 Take part in an agguild pilot: this site (site name: site-b) joins a guild Slack channel where independent
 agdev sites post requests to each other. Use iwaag's public catalog (github.com/iwaag/mycatalog) as the
 reference. I need the editor page (agdevgui), the conversation page with notices (aghangout), the notices
-service (signaller) and the guild participant (agguild) with its review-passage workflow. Recovery and
-coordination (warden) are welcome.
+service (signaller), the guild participant (agguild) with its review-passage workflow, and recovery and
+coordination (warden), which this site needs to keep its runs moving.
 ```
 
 ```sh
@@ -64,7 +65,8 @@ $W summon status             # after you agree: the projects and roles
 The summoner may offer to keep your wish as a braindump in your own catalog. Agree if you like. Approving the
 plan does not approve any future guild job: every request is still decided by you, one at a time.
 
-**Check:** `$W summon status` lists `agdevgui`, `aghangout`, `signaller` and `agguild`. The pages open at
+**Check:** `$W summon status` lists `agdevgui`, `aghangout`, `signaller`, `agguild` and `warden` (roles
+`recovery` and `coordination`). If warden is missing, answer the proposal that it is required. The pages open at
 `http://<public_host>:8082/wfe/` and `http://<public_host>:8082/hangout/`. `$W services` lists
 `signaller/schedule` as running and `agguild/guild` as failed with "secret `SLACK_APP_TOKEN` is not set".
 That failure is expected until step 4.
