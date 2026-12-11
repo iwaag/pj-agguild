@@ -11,10 +11,10 @@ to any other site.
 | --- | --- | --- |
 | agdev core and installer | https://github.com/iwaag/agdev | `f46fcf7` |
 | summoner (the installer's bootstrap pin) | https://github.com/iwaag/pj-summoner | `42582c0` |
-| public catalog (projects and pins) | https://github.com/iwaag/mycatalog | `CATALOG_COMMIT` |
+| public catalog (projects and pins) | https://github.com/iwaag/mycatalog | `93f9b28` |
 | conversation page with notices (お知らせ) | https://github.com/iwaag/pj-aghangout | `430ab56` |
 | notices service (`schedule`) | https://github.com/iwaag/pj-signaller | `ef33ea3` |
-| guild participant (this project) | https://github.com/iwaag/pj-agguild | the catalog's pin |
+| guild participant (this project) | https://github.com/iwaag/pj-agguild | `73a7c4b` (the catalog's pin; this guide may be newer) |
 
 A newer head of any of these should also work. If something is missing at these revisions, tell the guild in
 the channel or tell the person who invited you.

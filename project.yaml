@@ -10,9 +10,6 @@ goals:
   - No site needs access to another site's machine, network or records; each keeps its own ledger
   - A fresh site can join from public, revision-linked instructions
 guides: [agent/guide.md]
-workflows:
-  shared:
-    - publication-edit
 services:
   guild:
     description: Guild participation over Slack (Socket Mode); the local list and decision pages for guild requests (service/README.md)
