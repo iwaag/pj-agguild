@@ -13,7 +13,7 @@ to any other site.
 | --- | --- | --- |
 | agdev core and installer | https://github.com/iwaag/agdev | `e95489b` |
 | summoner (the installer's bootstrap pin; it has `create`, which the guild intake uses for a new project) | https://github.com/iwaag/pj-summoner | `17eff2e` |
-| public catalog (projects and pins) | https://github.com/iwaag/mycatalog | `cdcdfce` |
+| public catalog (projects, pins and the fragment `confirm`) | https://github.com/iwaag/mycatalog | `b95b530` |
 | conversation page with notices (お知らせ) | https://github.com/iwaag/pj-aghangout | `430ab56` |
 | conversation partner of aghangout and the guild intake (required), with its orchestration cards | https://github.com/iwaag/pj-ponderer | `b70e633` |
 | notices service (`schedule`) | https://github.com/iwaag/pj-signaller | `ef33ea3` |
@@ -81,6 +81,19 @@ required: aghangout's top page talks to ponderer, and warden keeps runs moving. 
 `http://<public_host>:8082/wfe/` and `http://<public_host>:8082/hangout/`. `$W services` lists
 `signaller/schedule` as running and `agguild/guild` as failed with "secret `SLACK_APP_TOKEN` is not set".
 That failure is expected until step 4.
+
+### 2b. Adopt the fragment the `change` workflows end with
+
+agdevgui's and aghangout's `change` workflows end with the shared fragment `confirm`. It is published in
+iwaag's catalog as a workflow example, and a proposal does not bring it. Adopt it into your own catalog:
+
+```sh
+$W summon style iwaag --dry-run      # lists "fragment confirm …" and prints the adopt command with the commit it read
+$W summon workflow-example iwaag confirm --at <that commit, in full> --kind fragment --author <you>
+```
+
+**Check:** within a minute, `$W delegate targets` lists `change` of agdevgui and of aghangout as `ready`. The
+guild works without this step; only those two workflows wait for it.
 
 ## 3. Let guild requests reach the intake
 
