@@ -13,12 +13,12 @@ to any other site.
 | --- | --- | --- |
 | agdev core and installer | https://github.com/iwaag/agdev | `f46fcf7` |
 | summoner (the installer's bootstrap pin; `17eff2e` adds `create`, which the guild intake uses for a new project) | https://github.com/iwaag/pj-summoner | `42582c0`, then `17eff2e` |
-| public catalog (projects and pins) | https://github.com/iwaag/mycatalog | `c0145ae` |
+| public catalog (projects and pins) | https://github.com/iwaag/mycatalog | `cdcdfce` |
 | conversation page with notices (お知らせ) | https://github.com/iwaag/pj-aghangout | `430ab56` |
-| conversation partner of aghangout and the guild intake (required), with its orchestration cards | https://github.com/iwaag/pj-ponderer | `ab683ca` |
+| conversation partner of aghangout and the guild intake (required), with its orchestration cards | https://github.com/iwaag/pj-ponderer | `b70e633` |
 | notices service (`schedule`) | https://github.com/iwaag/pj-signaller | `ef33ea3` |
 | recovery and coordination (required) | https://github.com/iwaag/pj-warden | `58ae553` |
-| guild participant (this project) | https://github.com/iwaag/pj-agguild | `3858b62` (the catalog's pin; this guide may be newer) |
+| guild participant (this project) | https://github.com/iwaag/pj-agguild | `9fa817d` (the catalog's pin; this guide may be newer) |
 
 A newer head of any of these should also work. If something is missing at these revisions, tell the guild in
 the channel or tell the person who invited you.
@@ -200,10 +200,10 @@ requests and pending posts are kept: the service upgrades them on start.
    (fast-forward only; your history is kept):
 
    ```sh
-   $W summon acquire https://github.com/iwaag/pj-agguild 3858b62 --dry-run   # read what it will do
-   $W summon acquire https://github.com/iwaag/pj-agguild 3858b62
-   $W summon acquire https://github.com/iwaag/pj-ponderer ab683ca --dry-run
-   $W summon acquire https://github.com/iwaag/pj-ponderer ab683ca
+   $W summon acquire https://github.com/iwaag/pj-agguild 9fa817d --dry-run   # read what it will do
+   $W summon acquire https://github.com/iwaag/pj-agguild 9fa817d
+   $W summon acquire https://github.com/iwaag/pj-ponderer b70e633 --dry-run
+   $W summon acquire https://github.com/iwaag/pj-ponderer b70e633
    $W summon acquire https://github.com/iwaag/pj-summoner 17eff2e --dry-run
    $W summon acquire https://github.com/iwaag/pj-summoner 17eff2e
    ```
