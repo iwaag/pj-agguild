@@ -2,7 +2,9 @@
 import { readFileSync, writeFileSync, renameSync } from 'node:fs'
 import { join } from 'node:path'
 
-const DEFAULTS = { site: null, channel: null, channelName: null, workflows: [], workflowsInfo: [], publicUrl: null }
+// intake: the workflow an accepted request is submitted to (ponderer/guild-intake); workflows: what it may ask for
+// guild work (the permitted scope); createProjects: whether it may propose a new project (second approval).
+const DEFAULTS = { site: null, channel: null, channelName: null, intake: null, workflows: [], workflowsInfo: [], createProjects: false, publicUrl: null }
 
 export class Config {
   constructor(dir) { this.file = join(dir, 'config.json'); this.data = { ...DEFAULTS }; try { Object.assign(this.data, JSON.parse(readFileSync(this.file, 'utf8'))) } catch { /* first start */ } }

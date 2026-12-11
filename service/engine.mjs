@@ -1,28 +1,55 @@
 // What the service does with what it hears and with what the owner decides.
-// States, incoming: candidate → (passed | accepted → [offered → selected | not-selected] → started → running
-//   → reporting → reported → received | changes-requested); other-site; withdrawn.
-// Outgoing: posting → posted → offered → selected → in-progress → reported → received | changes-requested.
-import { now } from './ledger.mjs'
-import { replyKind, rootOf, fmt, match, submissionText, cleanSite } from './guild.mjs'
+//
+// Incoming request, this site's participation (participants row 'self'):
+//   candidate → passed | closed (recruitment closed first)
+//   candidate → Accept → addressed/all: accepting → (our "Accepted by" confirmed in Slack, before any close) started
+//                       select: offered → selected (the requester's "Selected: us") → accepting → started
+//   accepting → too-late (the requester closed before our acceptance)
+//   started → running → reporting → reported → received | changes-requested;   other-site; withdrawn; not-selected
+// Outgoing request (this site asks): one participant per answering site (keyed by its Slack identity):
+//   offered → selected → working → reported (each report acknowledged on its own); the request: posted → offered →
+//   in-progress → reported → received, and recruitment open → closed.
+import { readFileSync, statSync, mkdirSync, writeFileSync, renameSync } from 'node:fs'
+import { join } from 'node:path'
+import { now, SELF } from './ledger.mjs'
+import { replyKind, rootOf, fmt, submissionText, cleanSite, commandOf } from './guild.mjs'
+import { zip } from './zip.mjs'
 
 const TERMINAL_RUN = new Set(['completed', 'failed', 'cancelled', 'stopped'])
+const STARTED = ['started', 'running', 'reporting', 'reported', 'received', 'changes-requested']
 const short = (s, n = 140) => { const t = (s ?? '').replace(/\s+/g, ' ').trim(); return t.length > n ? `${t.slice(0, n - 1)}…` : t }
+const fail = (status, msg) => Object.assign(new Error(msg), { status })
+const tsNum = ts => Number(ts ?? 0)
+const MAX_UPLOAD = 200 * 1024 * 1024
 
 export class Engine {
-  constructor({ ledger, slack, core, config, log }) {
-    Object.assign(this, { ledger, slack, core, config, log })
-    this.me = { user: null, bot: null, team: null }
+  constructor({ ledger, slack, core, config, log, dataDir }) {
+    Object.assign(this, { ledger, slack, core, config, log, dataDir })
+    this.me = { user: null, bot: null, team: null, name: null }
     this.state = { socket: 'starting', detail: '', lastError: null }
     this.names = new Map()
     this.busy = false
+    this._owner = { mtime: -1, value: null }
   }
   get site() { return this.config.get().site }
   get channel() { return this.config.get().channel }
+  get intake() { return this.config.get().intake ?? null }
+  get scope() { return this.config.get().workflows ?? [] }
   rid(channel, ts) { return `${this.me.team}:${channel}:${ts}` }
+
+  // The owner binding (owner.mjs writes it; read again when the file changes).
+  owner() {
+    const f = join(this.dataDir, 'owner.json')
+    let m = null
+    try { m = statSync(f).mtimeMs } catch { this._owner = { mtime: -1, value: null }; return null }
+    if (m !== this._owner.mtime) { let v = null; try { v = JSON.parse(readFileSync(f, 'utf8')) } catch { /* unreadable: no binding */ } this._owner = { mtime: m, value: v } }
+    return this._owner.value
+  }
 
   async start() {
     const a = await this.slack.call('auth.test')
-    this.me = { user: a.user_id, bot: a.bot_id, team: a.team_id, teamName: a.team, url: a.url }
+    this.me = { user: a.user_id, bot: a.bot_id, team: a.team_id, teamName: a.team, url: a.url, name: a.user }
+    try { const u = (await this.slack.call('users.info', { user: a.user_id })).user; this.me.name = u?.profile?.display_name || u?.real_name || u?.name || a.user } catch { /* users:read */ }
     this.ledger.set('team', a.team_id)
     if (!this.channel) {
       const chans = await this.slack.all('users.conversations', { types: 'public_channel,private_channel', exclude_archived: true }, 'channels').catch(() => [])
@@ -44,19 +71,19 @@ export class Engine {
     try {
       for (let rows = this.ledger.pendingEvents(); rows.length; rows = this.ledger.pendingEvents()) {
         for (const row of rows) {
-          try { await this.apply(JSON.parse(row.payload).event); this.ledger.markEvent(row.id) }
+          try { const p = JSON.parse(row.payload); await this.apply(p.event, p.team); this.ledger.markEvent(row.id) }
           catch (e) { this.log(`event ${row.event_key}: ${e.stack ?? e.message}`); this.ledger.markEvent(row.id, e.message) }
         }
       }
     } finally { this.busy = false }
   }
 
-  async apply(ev) {
+  async apply(ev, team) {
     if (!ev || ev.type !== 'message' || ev.channel !== this.channel) return
     if (ev.subtype === 'message_changed') return this.edited(ev.channel, ev.message)
     if (ev.subtype === 'message_deleted') return this.deleted(ev.channel, ev.deleted_ts)
     if (ev.subtype && !['bot_message', 'thread_broadcast', 'file_share', 'me_message'].includes(ev.subtype)) return
-    return this.message(ev.channel, ev)
+    return this.message(ev.channel, { ...ev, team: ev.team ?? team ?? this.me.team })
   }
 
   async name(user) {
@@ -73,13 +100,16 @@ export class Engine {
     const isRoot = !m.thread_ts || m.thread_ts === m.ts
     const mine = m.user === this.me.user || (m.bot_id && m.bot_id === this.me.bot)
     const author = m.user ?? m.bot_id
-    const k = isRoot ? { kind: 'root', site: null } : replyKind(m.text)
+    const cmd = !isRoot && !mine ? commandOf(m.text, this.me.user) : null
+    const k = isRoot ? { kind: 'root', site: null } : cmd ? { kind: 'command', site: null } : replyKind(m.text)
     this.ledger.q('INSERT OR IGNORE INTO messages(channel, ts, thread_ts, user, bot_id, text, edited, kind, site, seen) VALUES(?,?,?,?,?,?,?,?,?,?)')
       .run(channel, m.ts, m.thread_ts ?? null, author ?? null, m.bot_id ?? null, m.text ?? '', m.edited?.ts ?? null, k.kind, k.site, now())
     if (isRoot) return this.root(channel, m, mine)
     const r = this.ledger.requestByRoot(channel, m.thread_ts)
     if (!r) return
     if (mine) return this.ownPostSeen(m)
+    if (m.files?.length) this.filesSeen(r, m)
+    if (cmd) return this.command(r, m, cmd)
     return r.direction === 'in' ? this.incomingReply(r, m, k) : this.outgoingReply(r, m, k)
   }
 
@@ -89,17 +119,24 @@ export class Engine {
     if (mine) return this.ownPostSeen(m) // a request this site posted; its row was made at posting
     // A slash command Slack did not run ("/invite @bot" before the bot was in the channel) is not a request.
     if (/^\s*\/[a-z]+\b/i.test(m.text ?? '')) return
-    const { to, from, body } = rootOf(m.text ?? '', { myBotUser: this.me.user, mySite: this.site })
+    const { to, from, body, mode } = rootOf(m.text ?? '', { myBotUser: this.me.user, mySite: this.site })
     const permalink = await this.slack.call('chat.getPermalink', { channel, message_ts: m.ts }).then(j => j.permalink).catch(() => null)
     const state = to && to !== this.site ? 'other-site' : 'candidate'
     this.ledger.tx(() => {
-      this.ledger.q(`INSERT INTO requests(id, direction, team, channel, root_ts, author, author_name, author_site, to_site, text, body, state, created, updated, permalink)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, 'in', this.me.team, channel, m.ts, m.user ?? m.bot_id, null, from, to, m.text ?? '', body, state, now(), now(), permalink)
+      this.ledger.q(`INSERT INTO requests(id, direction, team, channel, root_ts, author, author_name, author_site, to_site, mode, text, body, state, created, updated, permalink)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, 'in', this.me.team, channel, m.ts, m.user ?? m.bot_id, null, from, to, mode, m.text ?? '', body, state, now(), now(), permalink)
       this.ledger.q('INSERT INTO revisions(request_id, revision, text, at) VALUES(?,?,?,?)').run(id, 1, body, now())
+      this.ledger.part(id, SELF, { state, site: this.site })
     })
     this.ledger.update(id, { author_name: await this.name(m.user) ?? (from ? `${from}'s bot` : m.bot_id) })
-    this.ledger.log(id, state === 'other-site' ? `request seen, addressed to ${to}: kept in the list, nothing to decide here` : `request seen${to ? ` (addressed to ${this.site})` : ' (open to any site)'}`)
-    if (state === 'candidate') { this.suggest(id); await this.noticeDecision(id) }
+    this.ledger.log(id, state === 'other-site' ? `request seen, addressed to ${to}: kept in the list, nothing to decide here` : `request seen (${mode === 'addressed' ? `addressed to ${this.site}` : mode === 'all' ? 'open to all: every accepting site starts' : 'open: sites offer, the requester selects'})`)
+    if (state === 'candidate') { await this.noticeDecision(id); await this.promptAccept(id) }
+  }
+
+  // The request's own state for incoming requests mirrors this site's participation.
+  setSelf(id, fields) {
+    this.ledger.part(id, SELF, fields)
+    if (fields.state) this.ledger.update(id, { state: fields.state })
   }
 
   async edited(channel, m) {
@@ -107,209 +144,579 @@ export class Engine {
     if (known && known.text === m.text) return
     this.ledger.q('UPDATE messages SET text=?, edited=? WHERE channel=? AND ts=?').run(m.text ?? '', m.edited?.ts ?? now(), channel, m.ts)
     const r = this.ledger.requestByRoot(channel, m.ts)
-    if (!r || r.direction !== 'in') return
+    if (!r || r.direction !== 'in') return // an edited reply (a command included) confers nothing
     const { body } = rootOf(m.text ?? '', { myBotUser: this.me.user, mySite: this.site })
     if (body === r.body) return
     const revision = r.revision + 1
     this.ledger.q('INSERT OR IGNORE INTO revisions(request_id, revision, text, at) VALUES(?,?,?,?)').run(r.id, revision, body, now())
-    const started = ['started', 'running', 'reporting', 'reported', 'received', 'changes-requested'].includes(r.state)
     this.ledger.update(r.id, { text: m.text ?? '', body, revision })
-    if (started) { this.ledger.log(r.id, `the post was edited (revision ${revision}); the run keeps the approved revision ${r.approved_revision}`); return }
-    if (['accepted', 'offered', 'selected'].includes(r.state)) {
-      this.ledger.update(r.id, { state: 'candidate', approved_revision: null, approved_text: null, approved_by: null, approved_at: null })
-      this.ledger.log(r.id, `the post was edited (revision ${revision}): the approval of revision ${r.approved_revision} no longer holds; decide again`)
+    for (const p of this.ledger.openPrompts(r.id, 'accept')) this.ledger.updatePrompt(p.id, { state: 'stale' })
+    const s = this.ledger.self(r.id)
+    if (STARTED.includes(s?.state) || s?.state === 'accepting') { this.ledger.log(r.id, `the post was edited (revision ${revision}); this site keeps the approved revision ${s.approved_revision}`); return }
+    if (['offered', 'selected'].includes(s?.state)) {
+      this.setSelf(r.id, { state: 'candidate', approved_revision: null, approved_text: null, approved_by: null, approved_at: null, approval_comment: null, approval_via: null })
+      this.ledger.log(r.id, `the post was edited (revision ${revision}): the approval of revision ${s.approved_revision} no longer holds; decide again`)
     } else this.ledger.log(r.id, `the post was edited (revision ${revision})`)
-    this.suggest(r.id)
-    if (['candidate', 'accepted', 'offered', 'selected'].includes(r.state)) await this.noticeDecision(r.id)
+    if (this.ledger.self(r.id)?.state === 'candidate') { await this.noticeDecision(r.id); await this.promptAccept(r.id) }
   }
 
   async deleted(channel, ts) {
     this.ledger.q('UPDATE messages SET deleted=1 WHERE channel=? AND ts=?').run(channel, ts)
     const r = this.ledger.requestByRoot(channel, ts)
     if (!r || r.direction !== 'in') return
-    if (['candidate', 'accepted', 'offered', 'selected', 'other-site'].includes(r.state)) {
-      this.ledger.update(r.id, { state: 'withdrawn' })
+    const s = this.ledger.self(r.id)
+    if (['candidate', 'offered', 'selected', 'other-site'].includes(s?.state)) {
+      this.setSelf(r.id, { state: 'withdrawn' })
       this.ledger.log(r.id, 'the requester deleted the post: withdrawn, nothing starts')
+      this.closePrompts(r.id, 'withdrawn')
       await this.unnotice(r.id, 'the request was withdrawn')
-    } else this.ledger.log(r.id, 'the requester deleted the post; the run already started and continues')
+    } else this.ledger.log(r.id, 'the requester deleted the post; work already accepted continues')
+  }
+
+  // Another site's post in a thread: its participant row (by the identity that posted it).
+  otherSite(r, m, k) {
+    const pkey = m.user ?? m.bot_id
+    if (!pkey || !k.site) return
+    const p = this.ledger.participant(r.id, pkey)
+    if (k.kind === 'offer') this.ledger.part(r.id, pkey, { site: k.site, state: p?.state === 'selected' || p?.state === 'working' ? p.state : 'offered', offer_ts: m.ts })
+    if (k.kind === 'accepted') this.ledger.part(r.id, pkey, { site: k.site, state: 'working', accept_ts: m.ts })
+    if (k.kind === 'declined') this.ledger.part(r.id, pkey, { site: k.site, state: 'withdrawn' })
+    if (k.kind === 'report') {
+      this.ledger.part(r.id, pkey, { site: k.site, state: 'reported' })
+      this.ledger.q('INSERT OR IGNORE INTO reports(request_id, ts, pkey, site, text, links, at) VALUES(?,?,?,?,?,?,?)').run(r.id, m.ts, pkey, k.site, m.text ?? '', JSON.stringify(linksOf(m.text)), now())
+    }
+  }
+
+  // Which report an acknowledgement or a change request in plain words is about: the named site's latest, or the
+  // only one not yet acknowledged; null when it could be several (the page associates it).
+  reportFor(r, site) {
+    const reps = this.ledger.reports(r.id)
+    if (site) return reps.filter(x => x.site === site || (x.pkey === SELF && site === this.site)).at(-1) ?? null
+    const open = reps.filter(x => !x.ack_ref)
+    return open.length === 1 ? open[0] : null
   }
 
   async incomingReply(r, m, k) {
     const byRequester = (m.user ?? m.bot_id) === r.author
     const who = await this.name(m.user) ?? m.bot_id
-    if (k.kind === 'selected' && byRequester) {
+    if (!byRequester && ['offer', 'accepted', 'report', 'declined'].includes(k.kind)) {
+      this.otherSite(r, m, k)
+      this.ledger.log(r.id, `${k.site}: ${k.kind}`)
+      return
+    }
+    const s = this.ledger.self(r.id)
+    if (k.kind === 'selected' && byRequester && r.mode !== 'all') {
       if (k.site === this.site) return this.selectedUs(r.id, m.ts, `${who} wrote “${short(m.text, 80)}”`)
-      if (r.state === 'offered' || r.state === 'candidate' || r.state === 'accepted') {
-        this.ledger.update(r.id, { state: 'not-selected', selected_site: k.site, selection_ref: m.ts })
+      const other = this.ledger.participants(r.id).find(p => p.site === k.site && p.pkey !== SELF)
+      if (other) this.ledger.part(r.id, other.pkey, { state: 'selected', select_ts: m.ts })
+      if (['offered', 'candidate'].includes(s?.state)) {
+        this.setSelf(r.id, { state: 'not-selected' })
         this.ledger.log(r.id, `the requester selected ${k.site}: this site does not start`)
+        this.closePrompts(r.id, 'another site was selected')
         await this.unnotice(r.id, `the requester selected ${k.site}`)
       }
       return
     }
-    if (k.kind === 'received' && byRequester && ['reported', 'changes-requested'].includes(r.state)) return this.receivedBy(r.id, m.ts, who)
-    if (k.kind === 'changes' && byRequester && ['reported', 'received'].includes(r.state)) {
-      this.ledger.update(r.id, { state: 'changes-requested', changes_ref: m.ts })
-      this.ledger.log(r.id, `${who} asked for changes: “${short(m.text)}”. The next scope is for the parties to agree; nothing starts by itself`)
-      return this.noticeDecision(r.id, `Guild: changes requested on ${short(r.body, 50)}`)
+    if (k.kind === 'closed' && byRequester) return this.closedSeen(r, m.ts, who)
+    if ((k.kind === 'received' || k.kind === 'changes') && byRequester) {
+      const rep = this.reportFor(r, k.site)
+      if (!rep) { this.ledger.log(r.id, `${who}: “${short(m.text)}” — which report it is about is not clear; associate it on the page`); return }
+      if (k.kind === 'received') {
+        if (!rep.ack_ref) this.ledger.updateReport(r.id, rep.ts, { ack_ref: m.ts, ack_by: who, ack_at: now(), ack_via: 'thread' })
+        if (rep.pkey === SELF && ['reported', 'changes-requested'].includes(s?.state)) return this.receivedBy(r.id, who)
+        return this.ledger.log(r.id, `${who} acknowledged the report from ${rep.site}`)
+      }
+      this.ledger.updateReport(r.id, rep.ts, { changes_ref: m.ts })
+      if (rep.pkey === SELF) {
+        this.setSelf(r.id, { state: 'changes-requested' })
+        this.ledger.log(r.id, `${who} asked for changes: “${short(m.text)}”. The next scope is for the parties to agree; nothing starts by itself`)
+        return this.noticeDecision(r.id, `Guild: changes requested on ${short(r.body, 50)}`)
+      }
+      return this.ledger.log(r.id, `${who} asked ${rep.site} for changes`)
     }
     this.ledger.log(r.id, `reply by ${who}${k.kind !== 'comment' ? ` (${k.kind}${k.site ? ` ${k.site}` : ''})` : ''}: “${short(m.text)}”`)
   }
 
+  // The requester closed recruitment: candidates here are withdrawn; accepted work goes on and reports.
+  async closedSeen(r, ts, who) {
+    if (r.recruit !== 'closed' || tsNum(ts) < tsNum(r.close_ts)) this.ledger.update(r.id, { recruit: 'closed', close_ts: ts, close_by: who })
+    this.ledger.log(r.id, `${who} closed recruitment`)
+    if (r.direction !== 'in') return
+    const s = this.ledger.self(r.id)
+    if (s?.state === 'candidate') {
+      this.setSelf(r.id, { state: 'closed' })
+      this.ledger.log(r.id, 'recruitment closed before this site decided: nothing to decide any more')
+      this.closePrompts(r.id, 'recruitment closed')
+      await this.unnotice(r.id, 'recruitment closed')
+    }
+    if (s?.state === 'accepting') await this.confirmStart(r.id)
+  }
+
   async outgoingReply(r, m, k) {
     const who = await this.name(m.user) ?? m.bot_id
+    const pkey = m.user ?? m.bot_id
+    const owner = this.owner()
+    const byOwner = owner && m.user === owner.user
     if (k.kind === 'offer' && k.site) {
-      this.ledger.q('INSERT OR REPLACE INTO offers(request_id, site, ts, user, text, at) VALUES(?,?,?,?,?,?)').run(r.id, k.site, m.ts, m.user ?? m.bot_id, m.text ?? '', now())
-      if (['posted', 'offered'].includes(r.state)) this.ledger.update(r.id, { state: 'offered' })
+      this.otherSite(r, m, k)
+      this.ledger.q('INSERT OR REPLACE INTO offers(request_id, site, ts, user, text, at) VALUES(?,?,?,?,?,?)').run(r.id, k.site, m.ts, pkey, m.text ?? '', now())
+      this.outState(r.id)
       this.ledger.log(r.id, `offer from ${k.site}`)
-      if (!r.selected_site) await this.noticeOwn(r.id, `Guild: ${k.site} offers to take your request`)
+      if (r.mode === 'select' && !this.ledger.participants(r.id).some(p => p.state === 'selected')) await this.noticeOwn(r.id, `Guild: ${k.site} offers to take your request`)
       return
     }
     if (k.kind === 'accepted' && k.site) {
-      this.ledger.update(r.id, { state: 'in-progress', selected_site: r.selected_site ?? k.site })
+      this.otherSite(r, m, k)
+      this.outState(r.id)
       this.ledger.log(r.id, `${k.site} accepted and started`)
-      return this.unnotice(r.id, `${k.site} started`)
+      return r.mode === 'all' ? undefined : this.unnotice(r.id, `${k.site} started`)
     }
     if (k.kind === 'report' && k.site) {
-      this.ledger.update(r.id, { state: 'reported', report_ts: m.ts, report_site: k.site, report_text: m.text ?? '' })
+      this.otherSite(r, m, k)
+      this.outState(r.id)
       this.ledger.log(r.id, `report from ${k.site} arrived`)
       return this.noticeOwn(r.id, `Guild: report from ${k.site} — acknowledge it`)
     }
-    if (k.kind === 'declined' && k.site) { this.ledger.log(r.id, `${k.site}: “${short(m.text)}”`); return }
+    if (k.kind === 'declined' && k.site) { this.otherSite(r, m, k); this.outState(r.id); this.ledger.log(r.id, `${k.site}: “${short(m.text)}”`); return }
+    // This site's owner may also write the requester's words by hand in its own request's thread.
+    if (byOwner && k.kind === 'closed') return this.closedSeen(r, m.ts, who)
+    if (byOwner && (k.kind === 'received' || k.kind === 'changes')) {
+      const rep = this.reportFor(r, k.site)
+      if (!rep) { this.ledger.log(r.id, `${who}: “${short(m.text)}” — which report it is about is not clear; associate it on the page`); return }
+      this.ledger.updateReport(r.id, rep.ts, k.kind === 'received' ? { ack_ref: m.ts, ack_by: who, ack_at: now(), ack_via: 'thread' } : { changes_ref: m.ts })
+      this.outState(r.id)
+      return this.ledger.log(r.id, `${who} ${k.kind === 'received' ? 'acknowledged' : 'asked for changes on'} the report from ${rep.site} in the thread`)
+    }
     this.ledger.log(r.id, `reply by ${who}: “${short(m.text)}”`)
   }
 
-  // ---- the owner's and the requester's actions ------------------------------------------------------
-  suggest(id) {
+  // An outgoing request's state from its participants and reports.
+  outState(id) {
     const r = this.ledger.request(id)
-    const cands = this.config.get().workflowsInfo ?? []
-    const { best, why } = match(r.body, cands)
-    this.ledger.update(id, { workflow: best?.id ?? null, why })
+    const ps = this.ledger.participants(id)
+    const reps = this.ledger.reports(id)
+    let state = 'posted'
+    if (ps.some(p => p.state === 'offered')) state = 'offered'
+    if (ps.some(p => ['selected', 'working'].includes(p.state))) state = 'in-progress'
+    if (reps.length) {
+      const open = reps.filter(x => !x.ack_ref)
+      if (open.some(x => x.changes_ref)) state = 'changes-requested'
+      else if (open.length) state = 'reported'
+      else state = ps.some(p => ['selected', 'working'].includes(p.state) && !reps.some(x => x.pkey === p.pkey)) ? 'in-progress' : 'received'
+    }
+    for (const p of ps) {
+      const mine = reps.filter(x => x.pkey === p.pkey)
+      if (mine.length && p.state !== 'withdrawn') this.ledger.part(id, p.pkey, { state: mine.every(x => x.ack_ref) ? 'received' : 'reported' })
+    }
+    if (state !== r.state) this.ledger.update(id, { state })
+    return state
   }
 
-  async accept(id, { revision, workflow, by }) {
+  // ---- the owner's and the requester's actions ------------------------------------------------------
+  // The first approval: of the request's current revision, by the owner on the page or by their Slack command.
+  async accept(id, { revision, by, comment, via }) {
     const r = this.ledger.request(id)
-    if (!r || r.direction !== 'in') throw Object.assign(new Error('no such incoming request'), { status: 404 })
-    if (!['candidate', 'changes-requested'].includes(r.state)) throw Object.assign(new Error(`the request is ${r.state}; nothing to accept`), { status: 409 })
-    if (Number(revision) !== r.revision) throw Object.assign(new Error(`the request changed since the page was shown (revision ${r.revision}, the page showed ${revision}); reload and decide again`), { status: 409 })
-    const enabled = this.config.get().workflows ?? []
-    if (!enabled.includes(workflow)) throw Object.assign(new Error(`${workflow} is not enabled for guild requests on this site (Settings)`), { status: 400 })
-    const addressed = r.to_site === this.site
-    this.ledger.update(id, { state: addressed ? 'selected' : 'offered', approved_revision: r.revision, approved_text: r.body, approved_workflow: workflow, approved_by: by, approved_at: now(), ...(addressed ? { selected_site: this.site, selection_ref: r.root_ts } : {}) })
-    this.ledger.log(id, `${by} accepted revision ${r.revision} for ${workflow}`)
-    if (addressed) { await this.unnotice(id, 'accepted'); return this.begin(id) }
-    const wf = (this.config.get().workflowsInfo ?? []).find(w => w.id === workflow)
-    await this.send(`${id}:offer:${r.revision}`, id, 'offer', r.root_ts, fmt.offer(this.site, workflow, short(wf?.when || wf?.intent, 120)))
-    this.ledger.update(id, { offer_key: `${id}:offer:${r.revision}` })
-    // Offered: the decision is made; the requester's selection is awaited in the thread.
-    await this.unnotice(id, 'accepted; offer posted')
-    // A selection that arrived before the approval (a human replied early) counts now.
-    const early = this.ledger.thread(r.channel, r.root_ts).find(x => x.kind === 'selected' && x.user === r.author && x.site === this.site)
-    if (early) return this.selectedUs(id, early.ts, 'a selection already in the thread')
+    if (!r || r.direction !== 'in') throw fail(404, 'no such incoming request')
+    const s = this.ledger.self(r.id)
+    const rev = Number(String(revision ?? '').replace(/^r/i, ''))
+    // A replay, a double click or a second command for the same revision resolves to what already happened.
+    if (s?.approved_revision === rev && ['offered', 'selected', 'accepting', ...STARTED].includes(s.state)) return { already: true, state: s.state }
+    if (!['candidate', 'changes-requested'].includes(s?.state)) throw fail(409, `this site's part is ${s?.state}; nothing to accept`)
+    if (rev !== r.revision) throw fail(409, `the request changed since it was shown (revision ${r.revision}, the decision named ${revision}); decide again on the current revision`)
+    if (r.recruit === 'closed' && r.mode !== 'addressed') throw fail(409, 'the requester closed recruitment; this request takes no more sites')
+    if (!this.intake) throw fail(409, 'no intake workflow is set (Settings)')
+    const n = this.ledger.approvals(id).filter(a => a.kind === 'request').length + 1
+    this.ledger.q('INSERT OR IGNORE INTO approvals(request_id, kind, subject, decision, by, via, comment, at) VALUES(?,?,?,?,?,?,?,?)').run(id, 'request', `r${rev}${n > 1 ? `#${n}` : ''}`, 'accepted', by, via ?? 'page', comment ?? null, now())
+    const fields = { approved_revision: r.revision, approved_text: r.body, approved_by: by, approved_at: now(), approval_comment: comment || null, approval_via: via ?? 'page', intake: this.intake, route: null, route_why: null, children: null, receipt: null, run_ref: null, run_status: null, run_state: null, submit_error: null,
+      submission_key: `slack:${r.team}:${r.channel}:${r.root_ts}${n > 1 ? `:a${n}` : ''}` }
+    this.ledger.log(id, `${by} accepted revision ${r.revision}${via && via !== 'page' ? ' in Slack' : ''}${comment ? ` with the comment “${short(comment, 80)}”` : ''}`)
+    this.closePrompts(id, 'accepted', 'accept')
+    if (r.mode === 'select' && s.state === 'candidate') {
+      this.setSelf(id, { ...fields, state: 'offered' })
+      await this.send(`${id}:offer:${r.revision}`, id, 'offer', r.root_ts, fmt.offer(this.site, this.scopeText()))
+      await this.unnotice(id, 'accepted; offer posted')
+      const early = this.ledger.thread(r.channel, r.root_ts).find(x => x.kind === 'selected' && x.user === r.author && x.site === this.site)
+      if (early) await this.selectedUs(id, early.ts, 'a selection already in the thread')
+      return { state: this.ledger.self(id).state }
+    }
+    this.setSelf(id, { ...fields, state: 'accepting' })
+    await this.unnotice(id, 'accepted')
+    await this.begin(id, comment)
+    return { state: this.ledger.self(id).state }
+  }
+
+  scopeText() {
+    const intake = this.intake ?? '(no intake set)'
+    return `intake by ${intake}${this.scope.length ? `; may use ${this.scope.join(', ')}` : ''}${this.config.get().createProjects ? '; may propose a new project' : ''}`
   }
 
   async pass(id, { by, reason }) {
     const r = this.ledger.request(id)
-    if (!r || r.direction !== 'in') throw Object.assign(new Error('no such incoming request'), { status: 404 })
-    if (!['candidate', 'offered', 'changes-requested', 'accepted'].includes(r.state)) throw Object.assign(new Error(`the request is ${r.state}`), { status: 409 })
-    this.ledger.update(id, { state: 'passed' })
+    if (!r || r.direction !== 'in') throw fail(404, 'no such incoming request')
+    const s = this.ledger.self(id)
+    if (s?.state === 'passed') return { already: true }
+    if (!['candidate', 'offered', 'changes-requested'].includes(s?.state)) throw fail(409, `this site's part is ${s?.state}`)
+    this.setSelf(id, { state: 'passed' })
     this.ledger.log(id, `${by} passed${reason ? `: ${reason}` : ''} (nothing is posted)`)
+    this.closePrompts(id, 'passed')
     await this.unnotice(id, 'passed by the owner')
   }
 
-  // The owner confirms that a reply in the thread means a selection of this site, an acknowledgement or a request for changes.
-  async confirm(id, { ts, as, by }) {
+  // The owner confirms what a plain-language reply means: a selection of this site, an acknowledgement or changes
+  // (incoming), or the acknowledgement of one named report (outgoing).
+  async confirm(id, { ts, as, by, report }) {
     const r = this.ledger.request(id)
     const m = r && this.ledger.message(r.channel, ts)
-    if (!m || m.thread_ts !== r.root_ts) throw Object.assign(new Error('no such reply in this request\'s thread'), { status: 404 })
-    if (m.user !== r.author) throw Object.assign(new Error('only the requester\'s own reply can be read as their selection or acknowledgement'), { status: 409 })
-    this.ledger.log(id, `${by} read the requester's reply “${short(m.text, 80)}” as ${as}`)
+    if (!m || m.thread_ts !== r.root_ts) throw fail(404, 'no such reply in this request\'s thread')
+    const owner = this.owner()
+    const requesterWords = r.direction === 'in' ? m.user === r.author : (owner && m.user === owner.user)
+    if (!requesterWords) throw fail(409, 'only the requester\'s own reply can be read as their selection or acknowledgement')
+    this.ledger.log(id, `${by} read the reply “${short(m.text, 80)}” as ${as}${report ? ` of the report ${report}` : ''}`)
     if (as === 'selection') {
-      if (r.state !== 'offered') throw Object.assign(new Error(`the request is ${r.state}, not waiting for a selection`), { status: 409 })
+      if (this.ledger.self(id)?.state !== 'offered') throw fail(409, 'this site is not waiting for a selection')
       return this.selectedUs(id, ts, `${by} confirmed the requester's reply`)
     }
+    const rep = report ? this.ledger.report(id, report) : this.reportFor(r, r.direction === 'in' ? this.site : null)
+    if (!rep) throw fail(409, 'name the report this reply is about')
     if (as === 'acknowledgement') {
-      if (!['reported', 'changes-requested'].includes(r.state)) throw Object.assign(new Error(`the request is ${r.state}, no report to acknowledge`), { status: 409 })
-      return this.receivedBy(id, ts, await this.name(m.user))
+      this.ledger.updateReport(id, rep.ts, { ack_ref: ts, ack_by: await this.name(m.user), ack_at: now(), ack_via: `read by ${by}` })
+      if (r.direction === 'out') { this.outState(id); return }
+      if (rep.pkey === SELF) return this.receivedBy(id, await this.name(m.user))
+      return
     }
-    if (as === 'changes') { this.ledger.update(id, { state: 'changes-requested', changes_ref: ts }); return }
-    throw Object.assign(new Error('as: selection | acknowledgement | changes'), { status: 400 })
+    if (as === 'changes') {
+      this.ledger.updateReport(id, rep.ts, { changes_ref: ts })
+      if (r.direction === 'out') { this.outState(id); return }
+      if (rep.pkey === SELF) this.setSelf(id, { state: 'changes-requested' })
+      return
+    }
+    throw fail(400, 'as: selection | acknowledgement | changes')
   }
 
   async selectedUs(id, ts, how) {
+    const s = this.ledger.self(id)
     const r = this.ledger.request(id)
-    if (r.state === 'candidate') { this.ledger.update(id, { selected_site: this.site, selection_ref: ts }); this.ledger.log(id, `selected this site (${how}); waiting for the owner's decision`); return }
-    if (r.state !== 'offered') return
-    if (r.approved_revision !== r.revision) { this.ledger.log(id, 'selected, but the request changed after the approval; decide again'); return }
-    this.ledger.update(id, { state: 'selected', selected_site: this.site, selection_ref: ts })
+    if (s.state === 'candidate') { this.ledger.part(id, SELF, { select_ts: ts }); this.ledger.log(id, `selected this site (${how}); waiting for the owner's decision`); return }
+    if (s.state !== 'offered') return
+    if (s.approved_revision !== r.revision) { this.ledger.log(id, 'selected, but the request changed after the approval; decide again'); return }
+    this.setSelf(id, { state: 'accepting', select_ts: ts })
     this.ledger.log(id, `the requester selected this site (${how})`)
     return this.begin(id)
   }
 
-  // Approved and selected: say so in the thread, then submit the frozen text through local WFE.
-  async begin(id) {
+  // Approved (and selected): say so in the thread; start only once that post is confirmed in Slack and precedes any close.
+  async begin(id, comment) {
     const r = this.ledger.request(id)
-    await this.send(`${id}:accepted`, id, 'accepted', r.root_ts, fmt.accepted(this.site, r.approved_workflow))
-    this.ledger.update(id, { start_key: `${id}:accepted`, submission_key: `slack:${r.team}:${r.channel}:${r.root_ts}`, state: 'started' })
+    const key = `${id}:accepted${this.ledger.self(id).submission_key?.match(/:a\d+$/)?.[0] ?? ''}`
+    this.ledger.part(id, SELF, { accept_key: key })
+    const p = await this.send(key, id, 'accepted', r.root_ts, fmt.accepted(this.site, comment))
+    if (p.state === 'sent') return this.confirmStart(id)
+    this.ledger.log(id, 'the acceptance is not yet confirmed in Slack: nothing is submitted until it is')
+  }
+
+  async confirmStart(id) {
+    if (this.starting.has(id)) return
+    this.starting.add(id)
+    try { return await this._confirmStart(id) } finally { this.starting.delete(id) }
+  }
+  starting = new Set()
+  async _confirmStart(id) {
+    const r = this.ledger.request(id)
+    const s = this.ledger.self(id)
+    if (s?.state !== 'accepting') return
+    const p = s.accept_key && this.ledger.post(s.accept_key)
+    if (p?.state !== 'sent' || !p.ts) return
+    // Thread order decides a race with the requester's close: read the thread now, not only what was seen.
+    let closeTs = r.close_ts
+    if (r.mode !== 'addressed') {
+      try {
+        const msgs = await this.slack.all('conversations.replies', { channel: r.channel, ts: r.root_ts }, 'messages')
+        const owner = this.owner()
+        for (const m of msgs) {
+          if (m.ts === r.root_ts) continue
+          const byRequester = r.direction === 'in' ? (m.user ?? m.bot_id) === r.author : owner && m.user === owner.user
+          if (byRequester && replyKind(m.text).kind === 'closed' && (!closeTs || tsNum(m.ts) < tsNum(closeTs))) closeTs = m.ts
+        }
+      } catch (e) { this.log(`checking ${id} for a close: ${e.message}`); return } // retried by follow()
+    }
+    if (closeTs && tsNum(closeTs) < tsNum(p.ts)) {
+      if (r.recruit !== 'closed') this.ledger.update(id, { recruit: 'closed', close_ts: closeTs })
+      this.setSelf(id, { state: 'too-late', accept_ts: p.ts })
+      this.ledger.log(id, 'the requester closed recruitment before our acceptance reached the thread: nothing is submitted')
+      await this.send(`${id}:too-late`, id, 'declined', r.root_ts, fmt.tooLate(this.site))
+      return
+    }
+    this.setSelf(id, { state: 'started', accept_ts: p.ts })
     return this.submit(id)
   }
 
   async submit(id) {
     const r = this.ledger.request(id)
-    const text = submissionText(r, { mySite: this.site, owner: r.approved_by })
+    const s = this.ledger.self(id)
+    const cfg = this.config.get()
+    const text = submissionText(r, s, { mySite: this.site, scope: this.scope, createProjects: !!cfg.createProjects })
     try {
-      const { submission: s } = await this.core.submit({ workflow: r.approved_workflow, key: r.submission_key, text, about: `guild request ${r.permalink ?? r.id}` })
-      this.ledger.update(id, { receipt: s.receipt, run_ref: `${s.workspace}/${s.workflow}/${s.run}`, run_uid: s.uid, submit_error: null, state: 'running' })
-      this.ledger.log(id, `${s.duplicate ? 'submission already known' : 'submitted'}: ${s.receipt} → ${s.workspace}/${s.workflow}/${s.run}`)
+      const { submission: x } = await this.core.submit({ workflow: s.intake, key: s.submission_key, text, about: `guild request ${r.permalink ?? r.id}` })
+      this.setSelf(id, { receipt: x.receipt, run_ref: `${x.workspace}/${x.workflow}/${x.run}`, run_uid: x.uid, submit_error: null, state: 'running' })
+      this.ledger.log(id, `${x.duplicate ? 'submission already known' : 'submitted'}: ${x.receipt} → ${x.workspace}/${x.workflow}/${x.run}`)
     } catch (e) {
-      this.ledger.update(id, { submit_error: e.message })
+      this.ledger.part(id, SELF, { submit_error: e.message })
       this.ledger.log(id, `submission not confirmed: ${e.message} (retried with the same key)`)
     }
   }
 
-  async receivedBy(id, ts, who) {
-    this.ledger.update(id, { state: 'received', ack_ref: ts, ack_by: who, ack_at: now() })
-    this.ledger.log(id, `${who} acknowledged the report: received`)
+  async receivedBy(id, who) {
+    this.setSelf(id, { state: 'received' })
+    this.ledger.log(id, `${who} acknowledged this site's report: received`)
     await this.unnotice(id, 'received')
   }
 
   // Outgoing: this site's requester posts a request.
-  async postRequest({ text, to, by }) {
-    if (!this.channel) throw Object.assign(new Error('no guild channel is set (Settings)'), { status: 409 })
-    if (!text?.trim()) throw Object.assign(new Error('the request has no text'), { status: 400 })
-    const dest = to ? cleanSite(to) : null
+  async postRequest({ text, to, mode, by }) {
+    if (!this.channel) throw fail(409, 'no guild channel is set (Settings)')
+    if (!text?.trim()) throw fail(400, 'the request has no text')
+    const dest = to?.trim() ? cleanSite(to) : null
+    const m = dest ? 'addressed' : mode === 'all' ? 'all' : 'select'
+    if (m === 'addressed' && !dest) throw fail(400, 'name the site to address')
     const key = `out:${Date.now().toString(36)}:${Math.random().toString(36).slice(2, 8)}`
-    const p = await this.send(key, null, 'request', null, fmt.request(this.site, dest, text.trim()), { by, body: text.trim(), to: dest })
-    return p
+    return this.send(key, null, 'request', null, fmt.request(this.site, m, dest, text.trim()), { by, body: text.trim(), to: dest, mode: m })
   }
 
-  async select(id, { site, by }) {
+  async select(id, { site, pkey, by }) {
     const r = this.ledger.request(id)
-    if (!r || r.direction !== 'out') throw Object.assign(new Error('no such outgoing request'), { status: 404 })
-    if (r.selected_site) throw Object.assign(new Error(`${r.selected_site} is already selected`), { status: 409 })
-    const s = cleanSite(site)
-    await this.send(`${id}:selected`, id, 'selected', r.root_ts, fmt.selected(s))
-    this.ledger.update(id, { selected_site: s, state: 'selected' })
-    this.ledger.log(id, `${by} selected ${s}`)
-    await this.unnotice(id, `selected ${s}`)
+    if (!r || r.direction !== 'out') throw fail(404, 'no such outgoing request')
+    if (r.mode === 'all') throw fail(409, 'every accepting site starts on this request; nothing to select')
+    const ps = this.ledger.participants(id)
+    const chosen = ps.find(p => (pkey && p.pkey === pkey) || (!pkey && p.site === cleanSite(site)))
+    if (!chosen) throw fail(404, `no offer from ${site ?? pkey}`)
+    const already = ps.find(p => ['selected', 'working', 'reported', 'received'].includes(p.state))
+    if (already && already.pkey !== chosen.pkey) throw fail(409, `${already.site} is already selected`)
+    await this.send(`${id}:selected`, id, 'selected', r.root_ts, fmt.selected(chosen.site))
+    this.ledger.part(id, chosen.pkey, { state: chosen.state === 'offered' ? 'selected' : chosen.state })
+    this.ledger.update(id, { selected_site: chosen.site })
+    this.outState(id)
+    this.ledger.log(id, `${by} selected ${chosen.site}`)
+    await this.unnotice(id, `selected ${chosen.site}`)
   }
 
-  async acknowledge(id, { by, text }) {
+  async close(id, { by }) {
     const r = this.ledger.request(id)
-    if (!r || r.direction !== 'out') throw Object.assign(new Error('no such outgoing request'), { status: 404 })
-    if (!['reported', 'changes-requested'].includes(r.state)) throw Object.assign(new Error(`the request is ${r.state}; no report to acknowledge`), { status: 409 })
-    const p = await this.send(`${id}:received:${r.report_ts}`, id, 'received', r.root_ts, text?.trim() ? `Received — ${text.trim()}` : fmt.received(r.report_site))
-    if (p.state !== 'sent') throw Object.assign(new Error('the acknowledgement is not confirmed as posted yet; it is retried'), { status: 202 })
-    this.ledger.update(id, { state: 'received', ack_ref: p.ts, ack_by: by, ack_at: now() })
-    this.ledger.log(id, `${by} acknowledged the report from ${r.report_site}`)
-    await this.unnotice(id, 'acknowledged')
+    if (!r || r.direction !== 'out') throw fail(404, 'no such outgoing request')
+    const p = await this.send(`${id}:closed`, id, 'closed', r.root_ts, fmt.closed())
+    if (p.state === 'sent') { this.ledger.update(id, { recruit: 'closed', close_ts: p.ts, close_by: by }); this.ledger.log(id, `${by} closed recruitment`) }
+    else this.ledger.log(id, `${by} closed recruitment; the post is retried`)
   }
 
-  async requestChanges(id, { by, text }) {
+  // Acknowledge one report (by its Slack ts); others may still be in progress.
+  async acknowledge(id, { report, by, text }) {
     const r = this.ledger.request(id)
-    if (!r || r.direction !== 'out' || !['reported', 'received'].includes(r.state)) throw Object.assign(new Error('no report to answer'), { status: 409 })
-    const p = await this.send(`${id}:changes:${Date.now()}`, id, 'changes', r.root_ts, `Changes requested: ${text?.trim() || '(see below)'}`)
-    this.ledger.update(id, { state: 'changes-requested', changes_ref: p.ts })
-    this.ledger.log(id, `${by} asked for changes`)
+    if (!r || r.direction !== 'out') throw fail(404, 'no such outgoing request')
+    const rep = report ? this.ledger.report(id, report) : this.reportFor(r, null)
+    if (!rep) throw fail(409, 'name the report to acknowledge')
+    if (rep.ack_ref) return { already: true }
+    const p = await this.send(`${id}:received:${rep.ts}`, id, 'received', r.root_ts, fmt.received(rep.site, text?.trim()))
+    if (p.state !== 'sent') throw fail(202, 'the acknowledgement is not confirmed as posted yet; it is retried')
+    this.ledger.updateReport(id, rep.ts, { ack_ref: p.ts, ack_by: by, ack_at: now(), ack_via: 'page' })
+    this.outState(id)
+    this.ledger.log(id, `${by} acknowledged the report from ${rep.site}`)
+    if (!this.ledger.reports(id).some(x => !x.ack_ref)) await this.unnotice(id, 'acknowledged')
+  }
+
+  async requestChanges(id, { report, by, text }) {
+    const r = this.ledger.request(id)
+    if (!r || r.direction !== 'out') throw fail(404, 'no such outgoing request')
+    const rep = report ? this.ledger.report(id, report) : this.reportFor(r, null)
+    if (!rep) throw fail(409, 'name the report to answer')
+    const p = await this.send(`${id}:changes:${rep.ts}:${Date.now()}`, id, 'changes', r.root_ts, fmt.changes(rep.site, text?.trim()))
+    this.ledger.updateReport(id, rep.ts, { changes_ref: p.ts ?? p.key })
+    this.outState(id)
+    this.ledger.log(id, `${by} asked ${rep.site} for changes`)
+  }
+
+  // ---- the owner's commands in Slack ------------------------------------------------------------------
+  // Authority: an original human message, in the configured workspace and guild channel, in this request's thread,
+  // opening with a mention of this site's bot, whose actual sender is the site's current owner binding, posted after
+  // the binding (and the prompt it answers) became active. Each message is applied once.
+  async command(r, m, cmd) {
+    const team = m.team ?? this.me.team
+    const ins = this.ledger.q('INSERT OR IGNORE INTO commands(team, channel, ts, user, request_id, verb, target, text, outcome, at) VALUES(?,?,?,?,?,?,?,?,?,?)')
+      .run(team, m.channel ?? r.channel, m.ts, m.user ?? m.bot_id ?? null, r.id, cmd.verb, cmd.target, cmd.text, 'seen', now())
+    if (!ins.changes) return
+    const done = (outcome, detail) => {
+      this.ledger.q('UPDATE commands SET outcome=?, detail=? WHERE team=? AND channel=? AND ts=?').run(outcome, detail ?? null, team, r.channel, m.ts)
+      this.ledger.log(r.id, `Slack command ${cmd.verb}${cmd.target ? ` ${cmd.target}` : ''} from ${m.user ?? m.bot_id}: ${outcome}${detail ? ` — ${detail}` : ''}`)
+    }
+    const reply = text => this.send(`cmd:${r.channel}:${m.ts}`, r.id, 'command-reply', r.root_ts, text)
+    const owner = this.owner()
+    const refuse = (why, tell) => { done('refused', why); return tell ? reply(tell) : undefined }
+    if (!owner) return refuse('no owner binding on this site', `<@${m.user}> ${this.site} takes no commands in Slack (no owner is registered); its owner decides on the site's own page.`)
+    if (m.bot_id || m.subtype || !m.user) return refuse('not an original human message')
+    if (m.edited) return refuse('an edited message confers no authority')
+    if (team !== owner.team || team !== this.me.team) return refuse(`workspace ${team} is not the bound one`)
+    if (m.user !== owner.user) return refuse(`sender ${m.user} is not ${this.site}'s registered owner`, `<@${m.user}> only ${this.site}'s registered owner can ${cmd.verb} for ${this.site}. Nothing was done.`)
+    if (tsNum(m.ts) * 1000 < Date.parse(owner.since)) return refuse('posted before the owner binding was active')
+    if (r.direction !== 'in') return refuse('this site\'s own request', `<@${m.user}> this is ${this.site}'s own request; use its page to select, acknowledge or close.`)
+    try {
+      if (cmd.verb === 'accept') return await this.acceptCommand(r, m, cmd, owner, done, reply)
+      return await this.answerCommand(r, m, cmd, owner, done, reply)
+    } catch (e) {
+      done('failed', e.message)
+      return reply(`<@${m.user}> not done: ${e.message}`)
+    }
+  }
+
+  async acceptCommand(r, m, cmd, owner, done, reply) {
+    const s = this.ledger.self(r.id)
+    const current = this.ledger.request(r.id)
+    const prompt = this.ledger.prompts(r.id).filter(p => p.kind === 'accept' && p.post_ts && tsNum(p.post_ts) < tsNum(m.ts)).at(-1)
+    const restate = why => { done('stale', why); return this.promptAccept(r.id, { force: true, why: `<@${m.user}> ${why}. Nothing was done.` }) }
+    if (s?.approved_revision && ['offered', 'accepting', ...STARTED].includes(s.state)) {
+      done('already', `revision ${s.approved_revision} was accepted already (${s.state})`)
+      return reply(`<@${m.user}> already accepted (revision r${s.approved_revision}); nothing more was done.`)
+    }
+    if (!['candidate', 'changes-requested'].includes(s?.state)) { done('refused', `this site's part is ${s?.state}`); return reply(`<@${m.user}> nothing to accept: ${this.site}'s part in this request is ${s?.state}.`) }
+    if (!prompt) return restate('no acceptance prompt was showing when this was posted')
+    let rev
+    if (cmd.target) rev = Number(cmd.target.slice(1))
+    else if (current.revision === 1 && prompt.revision === 1 && prompt.state === 'open') rev = 1
+    else return restate(`the request was edited: name its current revision (r${current.revision})`)
+    if (rev !== current.revision) return restate(`revision r${rev} is not the current one (r${current.revision})`)
+    if (prompt.revision !== rev && !cmd.target) return restate('the prompt you answered is out of date')
+    const res = await this.accept(r.id, { revision: rev, by: owner.person, comment: cmd.text || null, via: `slack:${m.team ?? this.me.team}:${r.channel}:${m.ts}` })
+    done(res.already ? 'already' : 'accepted', `revision r${rev}${cmd.text ? `, comment kept as written` : ''}`)
+    if (this.ledger.request(r.id).mode === 'select') return reply(`<@${m.user}> accepted r${rev}: ${this.site} offered; it starts if the requester selects it.`)
+  }
+
+  async answerCommand(r, m, cmd, owner, done, reply) {
+    if (!cmd.text) { done('refused', 'no answer text'); return reply(`<@${m.user}> write the answer after \`answer\`. Nothing was done.`) }
+    const qs = this.ledger.prompts(r.id).filter(p => p.kind === 'question' && p.post_ts && tsNum(p.post_ts) < tsNum(m.ts) && (p.state === 'open' || tsNum(p.answered_ref) > tsNum(m.ts)))
+    const choices = () => qs.filter(p => p.state === 'open').map(p => `${p.label}: ${short(p.text, 100)}`).join('\n') || '(no question is open)'
+    let target
+    if (cmd.target) target = qs.find(p => p.label === cmd.target)
+    else if (qs.length === 1) target = qs[0]
+    else { done('ambiguous', `${qs.length} questions were open`); return reply(`<@${m.user}> ${qs.length ? 'several questions are open: name one, e.g. `answer ' + qs[0].label + ' …`' : 'no question was open when you wrote this'}. Nothing was done.\n${choices()}`) }
+    if (!target) { done('stale', `no open question ${cmd.target}`); return reply(`<@${m.user}> ${cmd.target} is not an open question here. Nothing was done.\n${choices()}`) }
+    return this.answerPrompt(target, { text: cmd.text, person: owner.person, receipt: `agguild:${m.team ?? this.me.team}:${r.channel}:${m.ts}`, via: `slack:${r.channel}:${m.ts}`, done, reply: t => reply(`<@${m.user}> ${t}`) })
+  }
+
+  // Deliver an answer to a run's question: re-read that it is still open, then WFE's normal answer route.
+  async answerPrompt(p, { text, person, receipt, via, done = () => {}, reply = () => {} }) {
+    const src = JSON.parse(p.source)
+    const fresh = await this.core.personRequests(0)
+    const item = fresh.items?.find(x => x.id === p.source_key)
+    if (!item) {
+      this.ledger.updatePrompt(p.id, { state: 'answered-elsewhere' })
+      done('already-answered', `${p.label} was no longer open`)
+      return reply(`${p.label} was already answered (or withdrawn) on ${this.site}; your words were not applied.`)
+    }
+    if (!src.api) { done('refused', 'this question has no answer route here'); return reply(`${p.label} can only be answered in its room on ${this.site}.`) }
+    try {
+      const res = await this.core.answer(src.api, { question: src.question, text, person, receipt })
+      this.ledger.updatePrompt(p.id, { state: 'answered', answered_ref: via?.split(':').at(-1) ?? now(), answer: text })
+      done(res.duplicate ? 'already' : 'answered', `${p.label} → ${src.run}`)
+      return reply(`${p.label} answered; ${this.site}'s run continues.`)
+    } catch (e) {
+      if (e.code === 'question-answered' || /answered/i.test(e.message)) {
+        this.ledger.updatePrompt(p.id, { state: 'answered-elsewhere' })
+        done('already-answered', e.message)
+        return reply(`${p.label} was answered meanwhile on ${this.site}; your words were not applied.`)
+      }
+      throw e
+    }
+  }
+
+  // Page: the owner answers a prompt (a relayed question, or a new-project proposal: the second approval).
+  async answerOnPage(id, pid, { text, decision, by }) {
+    const p = this.ledger.prompt(Number(pid))
+    if (!p || p.request_id !== id) throw fail(404, 'no such question')
+    if (p.state !== 'open') return { already: true, state: p.state }
+    if (p.kind === 'proposal') {
+      const pr = JSON.parse(p.source).proposal
+      if (!['approve', 'decline'].includes(decision)) throw fail(400, 'decision: approve | decline')
+      this.ledger.q('INSERT OR IGNORE INTO approvals(request_id, kind, subject, decision, by, via, comment, at) VALUES(?,?,?,?,?,?,?,?)').run(id, 'proposal', pr, decision === 'approve' ? 'approved' : 'declined', by, 'page', text || null, now())
+      this.ledger.log(id, `${by} ${decision === 'approve' ? 'approved' : 'declined'} the new-project proposal ${pr}`)
+      text = `${decision} ${pr}${text ? `\n${text}` : ''}`
+    }
+    if (!text?.trim()) throw fail(400, 'the answer has no text')
+    let out = null
+    await this.answerPrompt(p, { text, person: by, receipt: `agguild:page:${p.id}:${Date.now()}`, via: `page:${now()}`, reply: t => { out = t } })
+    return { result: out }
+  }
+
+  // ---- prompts in the thread --------------------------------------------------------------------------
+  async promptAccept(id, { force = false, why = null } = {}) {
+    const owner = this.owner()
+    const r = this.ledger.request(id)
+    const s = this.ledger.self(id)
+    if (!owner || !this.me.name || !['candidate', 'changes-requested'].includes(s?.state)) { if (why) await this.send(`stale:${id}:${Date.now()}`, id, 'command-reply', r.root_ts, why); return }
+    const key = `r${r.revision}`
+    let p = this.ledger.prompts(id).find(x => x.kind === 'accept' && x.source_key === key)
+    if (p && p.state === 'open' && !force) return
+    const text = fmt.acceptPrompt(this.site, this.me.name, r.revision, r.revision > 1, this.scopeText())
+    if (!p) {
+      this.ledger.q('INSERT INTO prompts(request_id, kind, label, source_key, revision, text, state, opened, updated) VALUES(?,?,?,?,?,?,?,?,?)').run(id, 'accept', `r${r.revision}`, key, r.revision, text, 'open', now(), now())
+      p = this.ledger.prompts(id).find(x => x.kind === 'accept' && x.source_key === key)
+    }
+    const postKey = `${id}:prompt:${key}${force ? `:${Date.now()}` : ''}`
+    this.ledger.updatePrompt(p.id, { state: 'open', post_key: postKey })
+    await this.send(postKey, id, 'prompt', r.root_ts, why ? `${why}\n${text}` : text)
+  }
+
+  closePrompts(id, why, kind) {
+    for (const p of this.ledger.prompts(id)) if (p.state === 'open' && (!kind || p.kind === kind)) this.ledger.updatePrompt(p.id, { state: `closed: ${why}` })
+  }
+
+  // Questions to this site's person from a guild run (the intake run or a child it delegated to): a guild-facing
+  // question is relayed to the thread with a short id; a new-project proposal stays on the local page.
+  async questions() {
+    const active = this.ledger.running().filter(p => p.run_ref)
+    if (!active.length) return
+    const all = await this.core.personRequests().catch(e => { this.log(`person requests: ${e.message}`); return null })
+    if (!all) return
+    const owner = this.owner()
+    for (const p of active) {
+      const [ws, wf, run] = p.run_ref.split('/')
+      const runs = new Set([`${ws}/${wf}/${run}`, ...JSON.parse(p.children ?? '[]').map(c => c.ref)])
+      const items = (all.items ?? []).filter(i => i.kind === 'question' && i.run && runs.has(`${i.run.workspace}/${i.run.workflow}/${i.run.run}`))
+      const known = new Set(this.ledger.prompts(p.request_id).map(x => x.source_key))
+      for (const i of items) {
+        if (known.has(i.id)) continue
+        const proposal = /^\s*PROPOSAL\s+([A-Za-z0-9._-]+)\s*:/.exec(i.text ?? '')
+        const kind = proposal ? 'proposal' : 'question'
+        const n = this.ledger.prompts(p.request_id).filter(x => x.kind === 'question').length + 1
+        const label = proposal ? proposal[1] : `Q${n}`
+        const source = { run: `${i.run.workspace}/${i.run.workflow}/${i.run.run}`, question: i.action?.question, api: i.action?.api, room: i.action?.room ?? null, url: i.action?.url ?? i.run?.url, proposal: proposal?.[1] ?? null }
+        const choices = (i.action?.choices ?? []).map(c => c.label ?? c.value)
+        this.ledger.q('INSERT OR IGNORE INTO prompts(request_id, kind, label, source_key, source, text, choices, state, opened, updated) VALUES(?,?,?,?,?,?,?,?,?,?)')
+          .run(p.request_id, kind, label, i.id, JSON.stringify(source), i.text ?? '', JSON.stringify(choices), 'open', now(), now())
+        const row = this.ledger.prompts(p.request_id).find(x => x.source_key === i.id)
+        this.ledger.log(p.request_id, `${kind === 'proposal' ? `new-project proposal ${label} waits for the owner's approval on this page` : `question ${label} for the owner`}: “${short(i.text, 100)}”`)
+        if (kind === 'proposal') { await this.notify(p.request_id, `Guild: approve or decline the new-project proposal ${label}?`); continue }
+        if (!owner || !this.me.name) { await this.notify(p.request_id, `Guild: a question for you on ${short(this.ledger.request(p.request_id).body, 40)}`); continue }
+        const r = this.ledger.request(p.request_id)
+        const many = this.ledger.openPrompts(p.request_id, 'question').length > 1
+        const key = `${p.request_id}:question:${row.id}`
+        this.ledger.updatePrompt(row.id, { post_key: key })
+        await this.send(key, p.request_id, 'prompt', r.root_ts, fmt.questionPrompt(this.site, this.me.name, label, i.text, many, choices))
+      }
+      // A question no longer listed was answered or withdrawn elsewhere (locally, or by the run itself).
+      if (all.complete) for (const x of this.ledger.prompts(p.request_id)) {
+        if (x.kind !== 'accept' && x.state === 'open' && !items.some(i => i.id === x.source_key)) {
+          this.ledger.updatePrompt(x.id, { state: 'answered-elsewhere' })
+          this.ledger.log(p.request_id, `${x.label} is no longer open (answered or withdrawn on this site)`)
+        }
+      }
+    }
+  }
+
+  // Candidates waiting for the owner get a prompt once a binding exists.
+  async prompts() {
+    if (!this.owner()) return
+    for (const r of this.ledger.openRequests()) {
+      if (r.direction !== 'in') continue
+      const s = this.ledger.self(r.id)
+      if (s?.state === 'candidate' && !this.ledger.openPrompts(r.id, 'accept').length) await this.promptAccept(r.id)
+    }
   }
 
   // ---- posting, with a durable outbox ---------------------------------------------------------------
@@ -317,8 +724,12 @@ export class Engine {
     let p = this.ledger.post(key)
     if (p?.state === 'sent') return p
     if (!p) {
-      this.ledger.q('INSERT INTO posts(key, request_id, kind, channel, thread_ts, text, state, created, updated) VALUES(?,?,?,?,?,?,?,?,?)')
-        .run(key, requestId, kind, this.channel, threadTs, text, 'pending', now(), now())
+      this.ledger.tx(() => {
+        this.ledger.q('INSERT INTO posts(key, request_id, kind, channel, thread_ts, text, state, created, updated) VALUES(?,?,?,?,?,?,?,?,?)')
+          .run(key, requestId, kind, this.channel, threadTs, text, 'pending', now(), now())
+        for (const [i, f] of (extra.files ?? []).entries())
+          this.ledger.q('INSERT INTO post_files(post_key, idx, name, src, size, state, updated) VALUES(?,?,?,?,?,?,?)').run(key, i, f.name, JSON.stringify(f.src), f.size ?? null, 'pending', now())
+      })
       if (kind === 'request') this.pendingRoots.set(key, extra)
     }
     return this.deliver(key)
@@ -327,10 +738,11 @@ export class Engine {
 
   async deliver(key) {
     const p = this.ledger.post(key)
+    if (p.state === 'files') return this.deliverFiles(key)
     this.ledger.q("UPDATE posts SET attempts=attempts+1, state='uncertain', updated=? WHERE key=?").run(now(), key)
     try {
       const j = await this.slack.call('chat.postMessage', { channel: p.channel, thread_ts: p.thread_ts ?? undefined, text: p.text, unfurl_links: false, unfurl_media: false, metadata: { event_type: 'agguild_post', event_payload: { key, kind: p.kind, site: this.site } } })
-      return this.delivered(key, j.ts)
+      return await this.delivered(key, j.ts)
     } catch (e) {
       // A call that may have reached Slack stays 'uncertain' and is checked against the channel before a resend.
       const definite = e.slack && !['request_timeout', 'internal_error', 'fatal_error', 'service_unavailable'].includes(e.slack)
@@ -340,54 +752,143 @@ export class Engine {
     }
   }
 
-  delivered(key, ts) {
+  async delivered(key, ts) {
     const p = this.ledger.post(key)
-    this.ledger.q("UPDATE posts SET state='sent', ts=?, error=NULL, updated=? WHERE key=?").run(ts, now(), key)
+    if (p.state === 'sent' || (p.state === 'files' && p.ts)) return p
+    const files = this.ledger.postFiles(key)
+    this.ledger.q('UPDATE posts SET state=?, ts=?, error=NULL, updated=? WHERE key=?').run(files.some(f => f.state !== 'shared') ? 'files' : 'sent', ts, now(), key)
     if (p.kind === 'request') {
       const extra = this.pendingRoots.get(key) ?? {}
       const body = extra.body ?? p.text.split('\n').slice(2).join('\n')
       const id = this.rid(p.channel, ts)
       if (!this.ledger.request(id)) {
+        const parsed = rootOf(p.text, { myBotUser: null, mySite: this.site })
         this.ledger.tx(() => {
-          this.ledger.q(`INSERT INTO requests(id, direction, team, channel, root_ts, author, author_name, author_site, to_site, text, body, state, created, updated, approved_by)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, 'out', this.me.team, p.channel, ts, this.me.user, extra.by ?? null, this.site, extra.to ?? (/^Request from \S+ to (\S+)/.exec(p.text)?.[1] ?? null), p.text, body, 'posted', now(), now(), extra.by ?? null)
+          this.ledger.q(`INSERT INTO requests(id, direction, team, channel, root_ts, author, author_name, author_site, to_site, mode, text, body, state, created, updated, posted_by)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, 'out', this.me.team, p.channel, ts, this.me.user, extra.by ?? null, this.site, extra.to ?? parsed.to, extra.mode ?? parsed.mode, p.text, body, 'posted', now(), now(), extra.by ?? null)
           this.ledger.q('INSERT OR IGNORE INTO revisions(request_id, revision, text, at) VALUES(?,?,?,?)').run(id, 1, body, now())
           this.ledger.q('UPDATE posts SET request_id=? WHERE key=?').run(id, key)
         })
-        this.ledger.log(id, `posted by ${extra.by ?? 'this site'}${extra.to ? ` to ${extra.to}` : ' (open)'}`)
+        this.ledger.log(id, `posted by ${extra.by ?? 'this site'}${extra.to ? ` to ${extra.to}` : extra.mode === 'all' ? ' (open to all)' : ' (open: select one)'}`)
         this.slack.call('chat.getPermalink', { channel: p.channel, message_ts: ts }).then(j => this.ledger.update(id, { permalink: j.permalink })).catch(() => {})
       }
       this.pendingRoots.delete(key)
     }
     if (p.kind === 'report' && p.request_id) {
-      this.ledger.update(p.request_id, { state: 'reported', report_ts: ts })
-      this.ledger.log(p.request_id, 'report delivered to the thread')
+      const s = this.ledger.self(p.request_id)
+      const fl = files.map(f => ({ name: f.name }))
+      this.ledger.q('INSERT OR IGNORE INTO reports(request_id, ts, pkey, site, text, files, at) VALUES(?,?,?,?,?,?,?)').run(p.request_id, ts, SELF, this.site, p.text, JSON.stringify(fl), now())
+      if (s?.state === 'reporting') this.setSelf(p.request_id, { state: 'reported' })
+      this.ledger.log(p.request_id, `report delivered to the thread${files.length ? `; ${files.length} file(s) to attach` : ''}`)
     }
+    if (p.kind === 'prompt') this.ledger.q('UPDATE prompts SET post_ts=? WHERE post_key=?').run(ts, key)
+    if (p.kind === 'closed' && p.request_id) { const r = this.ledger.request(p.request_id); if (r.recruit !== 'closed') this.ledger.update(p.request_id, { recruit: 'closed', close_ts: ts }) }
+    if (p.kind === 'accepted' && p.request_id) queueMicrotask(() => this.confirmStart(p.request_id).catch(e => this.log(`start ${p.request_id}: ${e.message}`)))
+    if (files.length) return this.deliverFiles(key)
     return this.ledger.post(key)
   }
 
+  // A report's files: each uploaded once (its Slack file id kept), then shared in the thread under the report.
+  async deliverFiles(key) {
+    const p = this.ledger.post(key)
+    const s = p.request_id && this.ledger.self(p.request_id)
+    const [ws, wf, run] = (s?.run_ref ?? '').split('/')
+    for (const f of this.ledger.postFiles(key)) {
+      if (f.state !== 'pending' && f.state !== 'failed') continue
+      try {
+        const src = JSON.parse(f.src)
+        const bytes = src.bundle
+          ? zip(await Promise.all(src.bundle.map(async b => ({ name: b.name, data: await this.core.runBytes(ws, wf, run, b.path) }))))
+          : await this.core.runBytes(ws, wf, run, src.path)
+        if (bytes.length > MAX_UPLOAD) throw Object.assign(new Error(`${bytes.length} bytes is more than this site uploads to Slack; agree on a link in the thread`), { keep: 'too-large' })
+        const id = await this.slack.upload(bytes, f.name)
+        this.ledger.q('UPDATE post_files SET file_id=?, size=?, state=?, error=NULL, updated=? WHERE post_key=? AND idx=?').run(id, bytes.length, 'uploaded', now(), key, f.idx)
+      } catch (e) {
+        this.ledger.q('UPDATE post_files SET state=?, error=?, updated=? WHERE post_key=? AND idx=?').run(e.keep ?? 'failed', e.message, now(), key, f.idx)
+        this.log(`file ${f.name} of ${key}: ${e.message}`)
+      }
+    }
+    const ready = this.ledger.postFiles(key).filter(f => f.state === 'uploaded')
+    if (ready.length) {
+      try {
+        await this.slack.complete(ready.map(f => ({ id: f.file_id, title: f.name })), p.channel, p.thread_ts ?? p.ts, `Files from ${this.site} for the report above.`)
+        for (const f of ready) this.ledger.q("UPDATE post_files SET state='shared', updated=? WHERE post_key=? AND idx=?").run(now(), key, f.idx)
+      } catch (e) {
+        // A completed upload that was not confirmed: Slack says so on a repeat; anything else is retried.
+        for (const f of ready) {
+          const info = await this.slack.call('files.info', { file: f.file_id }).then(j => j.file).catch(() => null)
+          const shared = info && Object.values(info.shares ?? {}).some(x => x?.[p.channel])
+          this.ledger.q('UPDATE post_files SET state=?, error=?, updated=? WHERE post_key=? AND idx=?').run(shared ? 'shared' : 'uploaded', shared ? null : e.message, now(), key, f.idx)
+        }
+        this.log(`sharing files of ${key}: ${e.message}`)
+      }
+    }
+    if (this.ledger.postFiles(key).every(f => f.state === 'shared')) {
+      this.ledger.q("UPDATE posts SET state='sent', updated=? WHERE key=?").run(now(), key)
+      if (p.request_id) this.ledger.log(p.request_id, 'the report\'s files are shared in the thread')
+    } else this.ledger.q('UPDATE posts SET updated=? WHERE key=?').run(now(), key)
+    return this.ledger.post(key)
+  }
+
+  async retryFile(key, idx) {
+    const f = this.ledger.postFiles(key).find(x => x.idx === Number(idx))
+    if (!f) throw fail(404, 'no such file')
+    if (f.state === 'shared') return
+    this.ledger.q("UPDATE post_files SET state='pending', updated=? WHERE post_key=? AND idx=?").run(now(), key, f.idx)
+    return this.deliverFiles(key)
+  }
+
   // A post of this site seen in the channel: binds an uncertain outbox row by its metadata key.
-  ownPostSeen(m) {
+  async ownPostSeen(m) {
     const key = m.metadata?.event_payload?.key
     if (!key) return
     const p = this.ledger.post(key)
-    if (p && p.state !== 'sent') { this.delivered(key, m.ts); this.log(`post ${key} found in the channel`) }
+    if (p && !['sent', 'files'].includes(p.state)) { await this.delivered(key, m.ts); this.log(`post ${key} found in the channel`) }
   }
 
   // Before resending an uncertain post, look for it where it would be.
   async retryPosts() {
     for (const p of this.ledger.undelivered()) {
       if (Date.parse(p.updated) > Date.now() - 20_000) continue
+      if (p.state === 'files') { if (this.ledger.postFiles(p.key).some(f => ['pending', 'failed', 'uploaded'].includes(f.state))) await this.deliverFiles(p.key); continue }
       if (p.state === 'uncertain') {
         try {
           const msgs = p.thread_ts
             ? (await this.slack.call('conversations.replies', { channel: p.channel, ts: p.thread_ts, include_all_metadata: true, limit: 200 })).messages
             : (await this.slack.call('conversations.history', { channel: p.channel, oldest: String(Date.parse(p.created) / 1000 - 60), include_all_metadata: true, limit: 200 })).messages
           const found = msgs?.find(x => x.metadata?.event_payload?.key === p.key)
-          if (found) { this.delivered(p.key, found.ts); this.log(`post ${p.key} was delivered (found in the channel)`); continue }
+          if (found) { await this.delivered(p.key, found.ts); this.log(`post ${p.key} was delivered (found in the channel)`); continue }
         } catch (e) { this.log(`checking post ${p.key}: ${e.message}`); continue }
       }
       await this.deliver(p.key)
+    }
+  }
+
+  // ---- files other sites share -------------------------------------------------------------------------
+  filesSeen(r, m) {
+    for (const f of m.files ?? []) {
+      if (!f.id || f.mode === 'tombstone') continue
+      this.ledger.q('INSERT OR IGNORE INTO files(file_id, request_id, pkey, msg_ts, name, title, mimetype, size, state, at, updated) VALUES(?,?,?,?,?,?,?,?,?,?,?)')
+        .run(f.id, r.id, m.user ?? m.bot_id, m.ts, f.name ?? f.id, f.title ?? null, f.mimetype ?? null, f.size ?? null, 'pending', now(), '1970-01-01T00:00:00Z')
+    }
+    queueMicrotask(() => this.fetchFiles().catch(e => this.log(`files: ${e.message}`)))
+  }
+
+  async fetchFiles() {
+    for (const f of this.ledger.pendingFiles()) {
+      try {
+        const { file, bytes } = await this.slack.download(f.file_id)
+        const dir = join(this.dataDir, 'files', f.file_id)
+        mkdirSync(dir, { recursive: true })
+        const name = (file.name ?? f.name ?? f.file_id).replace(/[/\\\0]/g, '_')
+        writeFileSync(join(dir, `${name}.part`), bytes)
+        renameSync(join(dir, `${name}.part`), join(dir, name))
+        this.ledger.q("UPDATE files SET state='stored', path=?, name=?, size=?, mimetype=coalesce(?, mimetype), error=NULL, updated=? WHERE file_id=?").run(join(f.file_id, name), name, bytes.length, file.mimetype ?? null, now(), f.file_id)
+        this.ledger.log(f.request_id, `file ${name} kept (${bytes.length} bytes)`)
+      } catch (e) {
+        this.ledger.q("UPDATE files SET state='failed', error=?, updated=? WHERE file_id=?").run(e.message, now(), f.file_id)
+        this.log(`file ${f.file_id}: ${e.message}`)
+      }
     }
   }
 
@@ -411,45 +912,74 @@ export class Engine {
   async follow() {
     for (const r of this.ledger.openRequests()) {
       if (r.direction !== 'in') continue
-      if (r.state === 'started' || (r.state === 'running' && !r.receipt)) { await this.submit(r.id); continue }
-      if (r.state !== 'running') continue
+      const s = this.ledger.self(r.id)
+      if (s?.state === 'accepting') { await this.confirmStart(r.id); continue }
+      if (s?.state === 'started' || (s?.state === 'running' && !s.receipt)) { await this.submit(r.id); continue }
+      if (s?.state !== 'running') continue
       try {
-        const s = (await this.core.submission(r.receipt)).submission
-        const ref = `${s.workspace}/${s.workflow}/${s.run}`
-        if (ref !== r.run_ref) this.ledger.update(r.id, { run_ref: ref })
-        const d = await this.core.run(s.workspace, s.workflow, s.run)
+        const x = (await this.core.submission(s.receipt)).submission
+        const ref = `${x.workspace}/${x.workflow}/${x.run}`
+        if (ref !== s.run_ref) this.ledger.part(r.id, SELF, { run_ref: ref })
+        const d = await this.core.run(x.workspace, x.workflow, x.run)
         const state = d.record?.execution?.state
-        const list = await this.core.runList(s.workspace).catch(() => [])
-        const status = list.find?.(x => x.ref === `${s.workflow}/${s.run}`)?.status?.text ?? state
-        if (status !== r.run_status) { this.ledger.update(r.id, { run_status: status, run_state: state }); this.ledger.log(r.id, `run: ${status}`) }
+        const list = await this.core.runList(x.workspace).catch(() => [])
+        const status = list.find?.(y => y.ref === `${x.workflow}/${x.run}`)?.status?.text ?? state
+        if (status !== s.run_status) { this.ledger.part(r.id, SELF, { run_status: status, run_state: state }); this.ledger.log(r.id, `run: ${status}`) }
+        await this.routeOf(r.id, x, d)
         if (TERMINAL_RUN.has(state)) await this.report(r.id, d, status)
       } catch (e) { this.log(`following ${r.id}: ${e.message}`) }
     }
   }
 
+  // The intake's routing decision (route.json in its run folder) and the children it delegated to.
+  async routeOf(id, x, d) {
+    const s = this.ledger.self(id)
+    const route = await this.core.runJson(x.workspace, x.workflow, x.run, 'route.json')
+    if (route?.route && (route.route !== s.route || route.why !== s.route_why)) {
+      this.ledger.part(id, SELF, { route: route.target ? `${route.route}: ${route.target}` : route.route, route_why: route.why ?? null })
+      this.ledger.log(id, `${x.workflow} chose: ${route.route}${route.target ? ` (${route.target})` : ''} — ${short(route.why, 160)}`)
+    }
+    const dl = await this.core.delegations(x.workspace, x.workflow, x.run).catch(() => null)
+    const children = (dl?.delegations ?? []).map(g => {
+      const c = g.child ?? {}
+      const ws = c.workspace ?? c.project, wf = c.workflow, run = c.run
+      return { d: g.id ?? g.delegation, target: g.target ? `${g.target.project}/${g.target.workflow}` : null, ref: ws && wf && run ? `${ws}/${wf}/${run}` : null, state: g.state ?? g.status?.state ?? null, page: ws && wf && run ? this.core.runPage(ws, wf, run) : null }
+    })
+    const json = JSON.stringify(children)
+    if (json !== (s.children ?? '[]') && children.length) { this.ledger.part(id, SELF, { children: json }); this.ledger.log(id, `delegated: ${children.map(c => `${c.target ?? '?'} → ${c.ref ?? 'not yet bound'}${c.state ? ` (${c.state})` : ''}`).join('; ')}`) }
+  }
+
   async report(id, d, status) {
     const r = this.ledger.request(id)
+    const s = this.ledger.self(id)
     const rec = d.record
     const nodes = Array.isArray(rec.nodes) ? rec.nodes : Object.values(rec.nodes ?? {})
     const outcomes = nodes.filter(n => n.outcome?.text).map(n => n.outcome.text)
     const failures = nodes.filter(n => n.failure).map(n => typeof n.failure === 'string' ? n.failure : n.failure.text ?? n.failure.reason ?? JSON.stringify(n.failure))
-    // A report file the run attached (guild-report.md or the first markdown artifact) is the findings when present.
-    const [ws, wf, run] = r.run_ref.split('/')
-    let findings = null
-    const arts = [...(rec.artifacts ?? []), ...nodes.flatMap(n => n.outcome?.artifacts ?? [])].map(a => typeof a === 'string' ? a : a.path).filter(p => p && /\.(md|txt)$/i.test(p))
-    const pick = arts.find(p => /guild-report|findings|report/i.test(p)) ?? arts[0]
-    if (pick) {
-      const res = await this.core.runFile(ws, wf, run, pick).catch(() => null)
-      if (res?.ok) findings = (await res.text()).trim()
+    const [ws, wf, run] = s.run_ref.split('/')
+    // result.json (the intake's selection: summary, files, bundles, links) when present; else a report file.
+    const result = await this.core.runJson(ws, wf, run, 'result.json')
+    let findings = result?.summary ?? null
+    if (!findings) {
+      const arts = [...(rec.artifacts ?? []), ...nodes.flatMap(n => n.outcome?.artifacts ?? [])].map(a => typeof a === 'string' ? a : a.path).filter(p => p && /\.(md|txt)$/i.test(p))
+      const pick = arts.find(p => /guild-report|findings|report/i.test(p)) ?? arts[0]
+      if (pick) { const res = await this.core.runFile(ws, wf, run, pick).catch(() => null); if (res?.ok) findings = (await res.text()).trim() }
     }
     const ok = rec.execution?.state === 'completed'
     let body = findings ?? (ok ? outcomes.join('\n\n') : [...failures, ...outcomes].join('\n\n'))
     if (!body) body = ok ? '(the run completed without a written result)' : '(the run ended without a written reason)'
     if (body.length > 11_000) body = `${body.slice(0, 11_000)}\n…(cut here: the full text stays at ${this.site})`
+    const files = [
+      ...(result?.files ?? []).map(f => ({ name: f.name ?? f.path.split('/').at(-1), src: { path: f.path } })),
+      ...(result?.bundles ?? []).map(b => ({ name: b.name.endsWith('.zip') ? b.name : `${b.name}.zip`, src: { bundle: (b.paths ?? []).map(p => ({ path: `${b.root ? `${b.root.replace(/\/$/, '')}/` : ''}${p}`, name: `${b.name.replace(/\.zip$/, '')}/${p}` })) } })),
+    ]
+    for (const b of result?.bundles ?? []) if (b.entry) body += `\n\n${b.name}: open ${b.entry} after unpacking.`
+    const links = (result?.links ?? []).filter(l => /^https?:\/\//.test(l.url ?? ''))
     const outcome = ok ? 'done.' : `the run ended without a result (${status}).`
-    this.ledger.update(id, { state: 'reporting', report_text: body, report_site: this.site, report_key: `${id}:report` })
-    this.ledger.log(id, `run ${rec.execution?.state}: posting the report`)
-    await this.send(`${id}:report`, id, 'report', r.root_ts, fmt.report(this.site, outcome, body))
+    this.setSelf(id, { state: 'reporting' })
+    this.ledger.log(id, `run ${rec.execution?.state}: posting the report${files.length ? ` with ${files.length} file(s)` : ''}`)
+    const key = `${id}:report${s.submission_key?.match(/:a\d+$/)?.[0] ?? ''}`
+    await this.send(key, id, 'report', r.root_ts, fmt.report(this.site, outcome, body, files, links), { files })
   }
 
   // ---- notices (signaller → aghangout's お知らせ) -----------------------------------------------------
@@ -472,4 +1002,8 @@ export class Engine {
     try { await this.core.withdraw(r.notice_id, reason); this.ledger.update(id, { notice_state: 'withdrawn' }) }
     catch (e) { this.log(`withdraw ${r.notice_id}: ${e.message}`) }
   }
+}
+
+export function linksOf(text) {
+  return [...new Set((text ?? '').match(/<?(https?:\/\/[^\s>|]+)(?:\|[^>]*)?>?/g)?.map(u => /https?:\/\/[^\s>|]+/.exec(u)[0]) ?? [])].map(url => ({ url }))
 }

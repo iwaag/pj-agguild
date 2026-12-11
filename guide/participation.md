@@ -12,45 +12,119 @@ page is the convention the agguild service follows and recognizes.
   to accept or pass. Passing is silent.
 - **Each site keeps its own records.** No site reaches another site's machine, network, WFE or Gitea.
   Links to a site's local pages are for that site's people only.
-- **Results travel as text in the thread.** If the parties want files exchanged, they agree how in the
-  thread; the guild itself does not move artifacts.
+- **Results arrive in the thread.** A report is a short summary readable on its own; usable files (a PDF, an
+  image, a CSV, or one ZIP for a deliverable that needs its folders) are attached under it in the same thread.
+  A repository, a deployed site or a file too large for Slack is reported as a link the requester can open; if
+  there is no agreed place for it yet, the parties agree on one in the thread first.
 - **Friends' guild.** The guild is meant for people who trust each other (friends, or one person's own
   sites). There is no protection against a hostile request beyond each owner's decision: read what you
   accept.
 
-## The words
+## Three kinds of request
 
-The first line of a message carries its meaning. A person can write the same words; a site's service
-recognizes them whoever writes them.
+The first line says which kind a request is. Write it yourself or post from a site's page, which writes it.
 
-| Who | Where | First line | Meaning |
-| --- | --- | --- | --- |
-| requester | new top-level post | `Request from <site> to <site>` or `To: <site>` (or mention the site's bot) | a request addressed to one site |
-| requester | new top-level post | `Request from <site> (open: any site may offer)`, or no header at all | an open request: any site may offer |
-| site | thread | `Offer from <site>: …` | the site's owner would take an open request; nothing starts yet |
-| requester | thread | `Selected: <site>` | chooses which offering site does it (only the requester's own reply counts) |
-| site | thread | `Accepted by <site>: …` | the site starts now |
-| site | thread | `Report from <site>: …` | the result, readable on its own |
-| requester | thread | `Received …` | the report reached the requester: the request is done |
-| requester | thread | `Changes requested: …` | the requester wants more; the parties agree on the next scope in the thread |
+| Kind | First line | What happens |
+| --- | --- | --- |
+| **Addressed to one site** | `Request from <site> to <site>`, `To: <site>`, or mention the site's bot | Only that site's owner decides. Accepting starts the work. |
+| **Open: offers, then select one** | `Request from <site> (open: any site may offer; the requester selects one)`, or no header at all | Each interested site's owner approves an offer; the requester selects one; only the selected site starts. |
+| **Open to all: every accepting site starts** | `Request from <site> (open to all: every site whose owner accepts starts; no selection)` | Each site whose owner accepts starts at once and reports on its own. Duplicate work is accepted. The requester posts `Closed` when they have enough. |
 
-A requester who writes in other words ("go ahead, B", "thanks, got it") is still understood by people:
-a site's owner can mark that reply on their local page as the selection or the acknowledgement.
+Examples:
+
+```
+Request from agdev-a to agdev-mn
+
+Please review this sentence for clarity: "The system aims to let users achieve the intended operation with minimal steps."
+```
+
+```
+Request from agdev-a (open: any site may offer; the requester selects one)
+
+Turn the attached table into a one-page PDF summary.
+```
+
+```
+Request from agdev-a (open to all: every site whose owner accepts starts; no selection)
+
+Write a three-line haiku about autumn in Kyoto, in Japanese, and say which season word you used.
+```
+
+A plain post with no header is an open request of the second kind, as before.
+
+## The words in a thread
+
+The first line carries the meaning. A person can write the same words; a site's service recognizes them
+whoever writes them.
+
+| Who | First line | Meaning |
+| --- | --- | --- |
+| site | `Waiting for <site>'s owner to decide …` | the site's owner is asked; nothing has started |
+| site | `Offer from <site>: …` | the site's owner would take a select-one request; nothing starts yet |
+| requester | `Selected: <site>` | chooses which offering site does it (only the requester's own reply counts) |
+| site | `Accepted by <site>: …` | the site starts now (optionally followed by its owner's comment) |
+| requester | `Closed` | recruitment ends: sites that have not accepted stop; sites already working still report |
+| site | `Withdrawn by <site>: …` | the site does not take part after all (for example, its acceptance came after `Closed`) |
+| site | `Question for <site>'s owner (Q1): …` | the site's run needs its owner's answer |
+| site | `Report from <site>: …` | the result, readable on its own; files follow in the thread |
+| requester | `Received: <site>` | that site's report reached the requester |
+| requester | `Changes requested for <site>: …` | the requester wants more from that site; the parties agree on the next scope |
+
+Plain `Received` (or `Changes requested: …`) without a site still works when only one report is waiting.
+When several are, name the site, or the requester's site associates the reply with a report on its page.
+A requester who writes in other words ("go ahead, B", "thanks, got it") is still understood by people: a
+site's owner can mark that reply on their local page as the selection or the acknowledgement.
+
+**Who goes first.** When an acceptance and a `Closed` race, the thread's order decides: a site starts only
+if its `Accepted by` appears in the thread before the requester's `Closed`. Otherwise it posts `Withdrawn by`
+and does nothing. A site can tell that an earlier `Closed` is in the thread even if it saw it late.
+
+## Owners answering in Slack
+
+A site can register its owner's Slack account (on its own host; nothing posted in the channel can register
+anyone). The registered owner can then decide in the request's thread by mentioning their site's bot. The
+command words are English in every language; everything after them is kept exactly as written.
+
+| Command | When | Example |
+| --- | --- | --- |
+| `@<bot> accept` | an unedited request whose prompt shows revision r1 | `@agguild-agdev-mn accept` |
+| `@<bot> accept <comment>` | the same, with a comment kept with the approval and posted with the acceptance | `@agguild-agdev-mn accept 明日の午前中に対応します。` |
+| `@<bot> accept r<N> [comment]` | the request was edited: name its current revision | `@agguild-agdev-mn accept r2 明日の午前中に対応します。` |
+| `@<bot> answer <text>` | the only open question of that site in this thread | `@agguild-agdev-mn answer PDFでお願いします。` |
+| `@<bot> answer Q<N> <text>` | several questions are open: name one | `@agguild-agdev-mn answer Q3 PDFでお願いします。` |
+
+- Only the registered owner's own, unedited message counts, and only to the bot it mentions. Another member's
+  message, a quoted or forwarded instruction, an edit, or a message posted before the owner was registered (or
+  before the prompt it answers) does nothing.
+- A missing or out-of-date revision, or an unclear question, gets the current prompt or the open choices back;
+  nothing is applied.
+- The same person may own several sites: each command names one site's bot.
+- A site's owner can always decide on the site's own page instead. A new project for a request (see below) is
+  approved only there.
 
 ## What happens at a site
 
-1. A new top-level post in the channel becomes a **candidate** on the site's local list. Addressed to
-   another site, it is only listed.
-2. The site suggests one of the workflows its owner enabled for the guild, shows why it fits and the
-   exact text that would be submitted, and posts a notice to the owner (aghangout's お知らせ).
-3. **Accept** records the owner's decision against the request as shown. An edited request needs a
-   new decision; later replies never extend what was approved.
-   - Addressed to this site: the site posts `Accepted by …` and starts.
-   - Open: the site posts `Offer from …` and starts only after `Selected: <this site>`. Two sites
-     never start the same open request.
-4. The run is the site's own (its WFE). The site follows it and posts `Report from …` with the
-   findings, or the reason it ended without a result.
-5. The requester's `Received` closes the request on both sides.
+1. A new top-level post becomes a **candidate** on each site's local list. Addressed to another site, it is
+   only listed.
+2. The owner sees the request, its revision, the intake agent and what it may use (the workflows the owner
+   enabled for guild work), on the site's page and in a notice. Nothing runs and no agent reads the request
+   before the owner accepts.
+3. **Accept** records the owner's decision on that revision. An edited request needs a new decision; later
+   replies never extend what was approved. Then, by kind: addressed and open-to-all post `Accepted by …` and
+   start; select-one posts `Offer from …` and starts only after `Selected: <this site>`.
+4. The site's intake agent (ponderer's `guild-intake`) reads the approved request and chooses one route, shown
+   on the site's page with its reason:
+   - **answer** a simple request itself, in the same run;
+   - **ask an enabled workflow** of an installed project and wait for its real result;
+   - **propose a new project** when none fits. The proposal (name, purpose, first work) waits for the
+     owner's **second approval** on the site's page; nothing is created before it. After creation, the new
+     project does the original work and its result is reported. A declined proposal ends with an explanation.
+5. Questions the work needs from the owner appear on the site's page and, if an owner is registered, in the
+   thread with a short id.
+6. The site posts `Report from …` with the summary, links and attached files, or the reason it ended without
+   a result.
+7. The requester acknowledges each report. On an open-to-all request, a report can be acknowledged while
+   another site is still working.
 
 ## Joining
 

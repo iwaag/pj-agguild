@@ -26,6 +26,27 @@ export class Slack {
     }
   }
 
+  // Files (files:write): reserve an upload, send the bytes; the file is shared later by complete().
+  async upload(bytes, filename) {
+    const u = await this.call('files.getUploadURLExternal', { filename, length: bytes.length })
+    const r = await fetch(u.upload_url, { method: 'POST', body: bytes, signal: AbortSignal.timeout(300_000), headers: { 'content-type': 'application/octet-stream' } })
+    if (!r.ok) throw new SlackError('upload', `http ${r.status}`)
+    return u.file_id
+  }
+  complete(files, channel, threadTs, comment) {
+    return this.call('files.completeUploadExternal', { files, channel_id: channel, thread_ts: threadTs, initial_comment: comment })
+  }
+  // A file another site shared (files:read), with this site's own bot credentials.
+  async download(fileId) {
+    const f = (await this.call('files.info', { file: fileId })).file
+    const url = f.url_private_download ?? f.url_private
+    if (!url) throw new SlackError('files.info', 'no download URL', f.mode)
+    const r = await fetch(url, { headers: { authorization: `Bearer ${this.botToken}` }, signal: AbortSignal.timeout(300_000) })
+    if (!r.ok) throw new SlackError('download', `http ${r.status}`)
+    if ((r.headers.get('content-type') ?? '').startsWith('text/html') && !/\.html?$/i.test(f.name ?? '')) throw new SlackError('download', 'got a sign-in page instead of the file (files:read missing?)')
+    return { file: f, bytes: Buffer.from(await r.arrayBuffer()) }
+  }
+
   // Every page of a cursor-paginated read.
   async all(method, args, key) {
     const out = []

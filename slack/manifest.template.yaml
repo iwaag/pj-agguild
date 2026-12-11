@@ -3,6 +3,8 @@
 #   https://api.slack.com/apps → Create New App → From a manifest → pick the workspace → paste this.
 # Replace <SITE> with your site name (the same name you enter on the service's Settings page).
 # Socket Mode: the site connects outward to Slack; no public request URL, no inbound port.
+# Changed scopes (agguild p2 added files:write and files:read): update the app's manifest, then reinstall the app to
+# the workspace (OAuth & Permissions → Reinstall) so the bot token carries them. If the Bot User OAuth Token shown afterwards differs, set it again as the secret.
 _metadata:
   major_version: 2
   minor_version: 1
@@ -23,6 +25,8 @@ oauth_config:
       - channels:read       # which channels the bot was invited to (Settings)
       - groups:read         # the same for private channels
       - users:read          # show the requester's name instead of a user id
+      - files:write         # attach a report's files in the request's thread (agguild p2)
+      - files:read          # keep the files other sites attach to their reports (agguild p2)
 settings:
   event_subscriptions:
     bot_events:

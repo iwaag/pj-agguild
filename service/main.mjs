@@ -19,10 +19,10 @@ const ledger = new Ledger(data)
 const config = new Config(data)
 const slack = new Slack({ botToken: env('SLACK_BOT_TOKEN'), appToken: env('SLACK_APP_TOKEN'), log })
 const core = new Core({ coreUrl, log })
-const engine = new Engine({ ledger, slack, core, config, log })
+const engine = new Engine({ ledger, slack, core, config, log, dataDir: data })
 
-const status = () => ({ socket: engine.state.socket, detail: engine.state.detail, site: config.get().site, channel: config.get().channel, team: engine.me.team, bot: engine.me.user, undelivered: ledger.undelivered().length })
-serve({ port, engine, ledger, config, core, log, status })
+const status = () => ({ socket: engine.state.socket, detail: engine.state.detail, site: config.get().site, channel: config.get().channel, team: engine.me.team, bot: engine.me.user, botName: engine.me.name, intake: config.get().intake, owner: engine.owner() ? { user: engine.owner().user, since: engine.owner().since } : null, undelivered: ledger.undelivered().length })
+serve({ port, engine, ledger, config, core, log, status, dataDir: data })
 
 // The page's own address, as people open it (the service directory knows the node's name).
 const findUrl = async () => {
@@ -52,5 +52,8 @@ slack.connect({
 
 every(30_000, 'follow runs', () => engine.follow())
 every(30_000, 'posts', () => engine.retryPosts())
+every(30_000, 'questions', () => engine.questions())
+every(60_000, 'prompts', () => engine.prompts())
+every(90_000, 'files', () => engine.fetchFiles())
 every(10 * 60_000, 'reconcile', () => engine.reconcile())
 every(15 * 60_000, 'address', findUrl)

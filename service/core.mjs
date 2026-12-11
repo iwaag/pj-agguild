@@ -45,7 +45,22 @@ export class Core {
   run(ws, wf, run) { return this.json(`api/workspaces/${enc(ws)}/runs/${enc(wf)}/${enc(run)}`) }
   runList(ws) { return this.json(`api/workspaces/${enc(ws)}/runs`) }
   runPage(ws, wf, run) { return `${this.base}#/ws/${enc(ws)}/run/${enc(wf)}/${enc(run)}` }
-  runFile(ws, wf, run, path) { return fetch(new URL(`api/projects/${enc(ws)}/runs/${enc(wf)}/${enc(run)}/raw?path=${enc(path)}`, this.base), { signal: AbortSignal.timeout(20_000) }) }
+  runFile(ws, wf, run, path) { return fetch(new URL(`api/projects/${enc(ws)}/runs/${enc(wf)}/${enc(run)}/raw?path=${enc(path)}`, this.base), { signal: AbortSignal.timeout(60_000) }) }
+  async runBytes(ws, wf, run, path) {
+    const r = await this.runFile(ws, wf, run, path)
+    if (!r.ok) throw new Error(`${path}: ${r.status}`)
+    return Buffer.from(await r.arrayBuffer())
+  }
+  async runJson(ws, wf, run, path) { const r = await this.runFile(ws, wf, run, path).catch(() => null); return r?.ok ? JSON.parse(await r.text()) : null }
+  delegations(ws, wf, run) { return this.json(`api/workspaces/${enc(ws)}/runs/${enc(wf)}/${enc(run)}/delegations`) }
+
+  // Everything waiting for the installation's person (docs/person-requests.md); maxAge 0 reads it fresh.
+  personRequests(maxAge = 10) { return this.json(`api/person/requests?maxAge=${maxAge}`) }
+  // The owner's answer to a run's question through WFE's normal route: ifOpen refuses when it was answered meanwhile,
+  // and the same receipt is a retransmission.
+  answer(api, { question, text, person, receipt }) {
+    return this.json(api, { method: 'POST', body: JSON.stringify({ op: 'question.answer', question, text, from: person, by: person, ifOpen: true, receipt }) })
+  }
 
   // Signaller's notices; a site without signaller still works from the service's own page.
   async notice(body) {

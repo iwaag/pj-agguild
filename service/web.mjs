@@ -1,53 +1,125 @@
 // The site's local pages and API. Opening a page changes nothing; every change is a POST.
 import { createServer } from 'node:http'
-import { submissionText } from './guild.mjs'
+import { createReadStream, statSync } from 'node:fs'
+import { join, resolve, sep } from 'node:path'
+import { submissionText, MODES } from './guild.mjs'
+import { SELF } from './ledger.mjs'
 
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
 const when = s => s ? new Date(s).toLocaleString('en-GB', { timeZone: process.env.TZ || undefined, dateStyle: 'medium', timeStyle: 'short' }) : ''
 const slackTime = ts => ts ? when(new Date(Number(ts) * 1000).toISOString()) : ''
+const enc = encodeURIComponent
+const size = n => n == null ? '' : n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`
 
 const STATE_TEXT = {
-  candidate: 'Waiting for your decision', passed: 'Passed', accepted: 'Accepted', offered: 'Offered; waiting for the requester to select a site',
-  selected: 'Selected; starting', started: 'Starting the run', running: 'Running', reporting: 'Posting the report', reported: 'Reported; waiting for the acknowledgement',
-  received: 'Received', 'changes-requested': 'Changes requested', withdrawn: 'Withdrawn by the requester', 'not-selected': 'Another site was selected', 'other-site': 'Addressed to another site',
-  posting: 'Posting', posted: 'Posted; waiting for offers', 'in-progress': 'In progress at the selected site',
+  candidate: 'Waiting for your decision', passed: 'Passed', offered: 'Offered; waiting for the requester to select a site',
+  selected: 'Selected', accepting: 'Accepted; confirming in the thread before starting', started: 'Starting the run', running: 'Running', reporting: 'Posting the report', reported: 'Reported; waiting for the acknowledgement',
+  received: 'Received', 'changes-requested': 'Changes requested', withdrawn: 'Withdrawn', 'not-selected': 'Another site was selected', 'other-site': 'Addressed to another site',
+  closed: 'Recruitment closed before a decision here', 'too-late': 'Accepted after recruitment closed; not started',
+  posting: 'Posting', posted: 'Posted; waiting for sites', 'in-progress': 'In progress', working: 'Working', seen: 'Seen',
 }
 
 const CSS = `
 :root{--bg:#f6f7f9;--fg:#1d232b;--mut:#5b6672;--card:#fff;--line:#d9dee4;--acc:#2457c5;--ok:#1d7a46;--warn:#a35b00;--bad:#b3261e}
 @media (prefers-color-scheme:dark){:root{--bg:#14171b;--fg:#e4e8ec;--mut:#9aa5b1;--card:#1d2227;--line:#323a43;--acc:#7aa7ff;--ok:#5ccf8b;--warn:#f0a948;--bad:#ff8a80}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif}
-main{max-width:60rem;margin:0 auto;padding:1rem}a{color:var(--acc)}h1{font-size:1.35rem;margin:.2rem 0 1rem}h2{font-size:1.05rem;margin:1.4rem 0 .5rem}
+main{max-width:62rem;margin:0 auto;padding:1rem}a{color:var(--acc)}h1{font-size:1.35rem;margin:.2rem 0 1rem}h2{font-size:1.05rem;margin:1.4rem 0 .5rem}h3{font-size:.98rem;margin:.2rem 0}
 .card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:.8rem 1rem;margin:.5rem 0}
-.mut{color:var(--mut);font-size:.9em}.state{font-weight:600}.st-candidate,.st-reported{color:var(--warn)}.st-received{color:var(--ok)}.st-passed,.st-withdrawn,.st-not-selected,.st-other-site{color:var(--mut)}
+.mut{color:var(--mut);font-size:.9em}.state{font-weight:600}.st-candidate,.st-reported,.st-offered{color:var(--warn)}.st-received{color:var(--ok)}.st-passed,.st-withdrawn,.st-not-selected,.st-other-site,.st-closed,.st-too-late{color:var(--mut)}
 pre{white-space:pre-wrap;word-break:break-word;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:.6rem;margin:.4rem 0;font:13px/1.45 ui-monospace,monospace}
 button{font:inherit;padding:.35rem .9rem;border-radius:6px;border:1px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer}button.primary{background:var(--acc);border-color:var(--acc);color:#fff}
 textarea,input,select{font:inherit;width:100%;padding:.4rem;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--fg)}
-form.inline{display:inline}.row{display:flex;gap:.5rem;flex-wrap:wrap;align-items:center}.err{color:var(--bad)}
+form.inline{display:inline}.row{display:flex;gap:.5rem;flex-wrap:wrap;align-items:center}.err{color:var(--bad)}.ok{color:var(--ok)}
 table{border-collapse:collapse;width:100%}td,th{text-align:left;padding:.3rem .4rem;border-bottom:1px solid var(--line);vertical-align:top}
-nav{display:flex;gap:1rem;margin-bottom:.6rem}`
+nav{display:flex;gap:1rem;margin-bottom:.6rem}.tag{display:inline-block;border:1px solid var(--line);border-radius:4px;padding:0 .35rem;font-size:.82em;color:var(--mut)}
+label.radio{display:block;margin:.15rem 0}label.radio input{width:auto}`
 
 const page = (title, body) => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title><style>${CSS}</style></head><body><main><nav><a href="/">Guild requests</a><a href="/settings">Settings</a></nav>${body}</main></body></html>`
 
-export function serve({ port, engine, ledger, config, core, log, status }) {
+export function serve({ port, engine, ledger, config, core, log, status, dataDir }) {
   let person = null
   const owner = async () => person ??= await core.person().catch(() => null) ?? 'the owner'
 
   const list = () => {
     const rs = ledger.requests()
-    const row = r => `<div class="card"><div class="row"><a href="/request/${encodeURIComponent(r.id)}"><b>${esc(short(r.body, 90))}</b></a></div>
-      <div class="mut">${r.direction === 'in' ? `from ${esc(r.author_name ?? r.author)}${r.author_site ? ` (${esc(r.author_site)})` : ''}` : `this site's request${r.to_site ? ` to ${esc(r.to_site)}` : ' (open)'}`} · ${slackTime(r.root_ts)} · <span class="state st-${r.state}">${esc(STATE_TEXT[r.state] ?? r.state)}</span></div></div>`
+    const row = r => `<div class="card"><div class="row"><a href="/request/${enc(r.id)}"><b>${esc(short(r.body, 90))}</b></a> <span class="tag">${esc(r.mode ?? '')}</span>${r.recruit === 'closed' && r.mode !== 'addressed' ? ' <span class="tag">closed</span>' : ''}</div>
+      <div class="mut">${r.direction === 'in' ? `from ${esc(r.author_name ?? r.author)}${r.author_site ? ` (${esc(r.author_site)})` : ''}` : `this site's request${r.to_site ? ` to ${esc(r.to_site)}` : ''}`} · ${slackTime(r.root_ts)} · <span class="state st-${r.state}">${esc(STATE_TEXT[r.state] ?? r.state)}</span></div></div>`
     const incoming = rs.filter(r => r.direction === 'in'), outgoing = rs.filter(r => r.direction === 'out')
     const undelivered = ledger.undelivered()
     const c = config.get(), s = status()
     return page('Guild requests', `<h1>Guild requests · ${esc(c.site ?? '(site name not set)')}</h1>
-      <div class="mut">Slack: ${esc(s.socket)}${s.detail ? ` (${esc(s.detail)})` : ''} · channel ${c.channelName ? `#${esc(c.channelName)}` : esc(c.channel ?? 'not set')} · workspace ${esc(engine.me.teamName ?? '?')}${!c.site || !c.channel || !c.workflows.length ? ' · <a href="/settings">finish the settings</a>' : ''}</div>
-      ${undelivered.length ? `<h2>Posts not yet confirmed in Slack</h2>${undelivered.map(p => `<div class="card"><b>${esc(p.kind)}</b> · ${esc(p.state)} · tried ${p.attempts}× · <span class="mut">${esc(p.error ?? '')}</span><pre>${esc(short(p.text, 300))}</pre></div>`).join('')}<div class="mut">Each is checked against the channel before it is sent again.</div>` : ''}
+      <div class="mut">Slack: ${esc(s.socket)}${s.detail ? ` (${esc(s.detail)})` : ''} · channel ${c.channelName ? `#${esc(c.channelName)}` : esc(c.channel ?? 'not set')} · workspace ${esc(engine.me.teamName ?? '?')} · owner in Slack: ${engine.owner() ? esc(engine.owner().user) : 'not registered'}${!c.site || !c.channel || !c.intake ? ' · <a href="/settings">finish the settings</a>' : ''}</div>
+      ${undelivered.length ? `<h2>Posts not yet confirmed in Slack</h2>${undelivered.map(p => `<div class="card"><b>${esc(p.kind)}</b> · ${esc(p.state)} · tried ${p.attempts}× · <span class="mut">${esc(p.error ?? '')}</span><pre>${esc(short(p.text, 300))}</pre>${filesOfPost(p)}</div>`).join('')}<div class="mut">Each is checked against the channel before it is sent again.</div>` : ''}
       <h2>Post a request</h2>
       <form class="card" method="post" action="/api/requests"><textarea name="text" rows="4" placeholder="What you ask the guild, in plain words"></textarea>
-        <div class="row" style="margin-top:.4rem"><input name="to" placeholder="Site (empty: open to any site)" style="max-width:18rem"><button class="primary">Post to the guild channel</button></div></form>
+        <div style="margin-top:.4rem">
+          <label class="radio"><input type="radio" name="mode" value="addressed"> <b>Address one site</b> — only that site's owner decides; name it: <input name="to" placeholder="site" style="max-width:12rem;display:inline-block"></label>
+          <label class="radio"><input type="radio" name="mode" value="select" checked> <b>Invite offers and select one</b> — sites offer; you select one; nothing starts before that</label>
+          <label class="radio"><input type="radio" name="mode" value="all"> <b>Let every accepting site start</b> — no selection; each site whose owner accepts does the work and reports; close recruitment when you have enough</label>
+        </div>
+        <div class="row" style="margin-top:.4rem"><button class="primary">Post to the guild channel</button></div></form>
       <h2>Incoming</h2>${incoming.map(row).join('') || '<div class="mut">None yet.</div>'}
       <h2>This site's requests</h2>${outgoing.map(row).join('') || '<div class="mut">None yet.</div>'}`)
+  }
+
+  const filesOfPost = p => {
+    const fs = ledger.postFiles(p.key)
+    return fs.length ? `<table>${fs.map(f => `<tr><td>${esc(f.name)}</td><td>${esc(f.state)}${f.file_id ? ` <span class="mut">${esc(f.file_id)}</span>` : ''}${f.error ? ` <span class="err">${esc(f.error)}</span>` : ''}</td><td>${f.state !== 'shared' ? `<form method="post" action="/posts/${enc(p.key)}/files/${f.idx}/retry"><button>Retry</button></form>` : ''}</td></tr>`).join('')}</table>` : ''
+  }
+
+  // Files received from a participant, each beside the report it came with (the latest report of the same poster at or
+  // before the file; a file that arrived first goes with that poster's first report).
+  const filesFor = (id, pkey, reps) => {
+    const mine = ledger.files(id).filter(f => f.pkey === pkey)
+    const of = new Map(reps.map(x => [x.ts, []]))
+    const loose = []
+    for (const f of mine) {
+      const rep = reps.filter(x => Number(x.ts) <= Number(f.msg_ts)).at(-1) ?? reps[0]
+      if (rep) of.get(rep.ts).push(f); else loose.push(f)
+    }
+    return { of, loose }
+  }
+  const fileLink = (id, f) => `<li>${f.state === 'stored' ? `<a href="/request/${enc(id)}/file/${enc(f.file_id)}">${esc(f.name)}</a>` : esc(f.name)} <span class="mut">${esc(size(f.size))} · ${f.state === 'stored' ? 'kept here' : `${esc(f.state)}${f.error ? `: ${esc(f.error)}` : ''}`}</span></li>`
+
+  const participantsHtml = (r, by) => {
+    const ps = ledger.participants(r.id).filter(p => r.direction === 'out' || p.pkey !== SELF)
+    if (!ps.length) return r.direction === 'out' ? '<div class="mut">No site has answered yet.</div>' : ''
+    const reps = ledger.reports(r.id)
+    const selectable = r.direction === 'out' && r.mode === 'select' && !ps.some(p => ['selected', 'working', 'reported', 'received'].includes(p.state))
+    return ps.map(p => {
+      const mine = reps.filter(x => x.pkey === p.pkey)
+      const { of, loose } = filesFor(r.id, p.pkey, mine)
+      return `<div class="card"><h3>${esc(p.site ?? p.pkey)} <span class="mut">(${esc(p.pkey)})</span> · <span class="state st-${p.state}">${esc(STATE_TEXT[p.state] ?? p.state)}</span></h3>
+        <div class="mut">${p.offer_ts ? `offered ${slackTime(p.offer_ts)} · ` : ''}${p.accept_ts ? `accepted ${slackTime(p.accept_ts)} · ` : ''}${p.select_ts ? `selected ${slackTime(p.select_ts)}` : ''}</div>
+        ${selectable && p.state === 'offered' ? `<form method="post" action="/request/${enc(r.id)}/select"><input type="hidden" name="pkey" value="${esc(p.pkey)}"><button class="primary">Select ${esc(p.site)}</button></form>` : ''}
+        ${mine.map(x => reportHtml(r, x, of.get(x.ts))).join('')}
+        ${loose.length ? `<div class="mut">Files that arrived before a report:</div><ul>${loose.map(f => fileLink(r.id, f)).join('')}</ul>` : ''}</div>`
+    }).join('')
+  }
+
+  const reportHtml = (r, x, files = []) => {
+    const links = JSON.parse(x.links ?? '[]')
+    const ack = x.ack_ref ? `<div class="ok">Acknowledged by ${esc(x.ack_by)} ${when(x.ack_at)}${x.ack_via ? ` <span class="mut">(${esc(x.ack_via)})</span>` : ''}</div>` : ''
+    const actions = r.direction === 'out' && !x.ack_ref ? `<form method="post" action="/request/${enc(r.id)}/ack" class="row"><input type="hidden" name="report" value="${esc(x.ts)}"><input name="text" placeholder="Optional words (default: “thanks”)" style="max-width:24rem"><button class="primary">Acknowledge ${esc(x.site)}'s report</button></form>
+      <form method="post" action="/request/${enc(r.id)}/changes" class="row" style="margin-top:.3rem"><input type="hidden" name="report" value="${esc(x.ts)}"><input name="text" placeholder="What should change" style="max-width:24rem"><button>Request changes</button></form>` : ''
+    return `<div style="margin-top:.5rem"><div class="mut">Report ${slackTime(x.ts)}${x.changes_ref ? ' · changes requested' : ''}</div><pre>${esc(x.text)}</pre>
+      ${files.length ? `<div>Files:</div><ul>${files.map(f => fileLink(r.id, f)).join('')}</ul>` : ''}
+      ${links.length ? `<div>Links:</div><ul>${links.map(l => `<li><a href="${esc(l.url)}">${esc(l.title ?? l.url)}</a></li>`).join('')}</ul>` : ''}${ack}${actions}</div>`
+  }
+
+  const promptsHtml = (r) => {
+    const ps = ledger.prompts(r.id).filter(p => p.kind !== 'accept')
+    if (!ps.length) return ''
+    return `<h2>Questions and proposals</h2>${ps.map(p => {
+      const src = JSON.parse(p.source ?? '{}')
+      const choices = JSON.parse(p.choices ?? '[]')
+      const open = p.state === 'open'
+      const form = !open ? '' : p.kind === 'proposal'
+        ? `<form method="post" action="/request/${enc(r.id)}/answer"><input type="hidden" name="prompt" value="${p.id}"><input name="text" placeholder="Optional words to the intake"><div class="row" style="margin-top:.3rem"><button class="primary" name="decision" value="approve">Approve proposal ${esc(p.label)} (creates the project)</button><button name="decision" value="decline">Decline</button></div></form>`
+        : `<form method="post" action="/request/${enc(r.id)}/answer"><input type="hidden" name="prompt" value="${p.id}"><textarea name="text" rows="2" placeholder="Your answer"></textarea><button class="primary" style="margin-top:.3rem">Answer ${esc(p.label)}</button></form>`
+      return `<div class="card"><b>${p.kind === 'proposal' ? `New-project proposal ${esc(p.label)} (second approval, this page only)` : `${esc(p.label)} · question`}</b> · <span class="mut">${esc(p.state)}${src.run ? ` · run ${esc(src.run)}` : ''}${p.post_ts ? ` · shown in Slack ${slackTime(p.post_ts)}` : ''}</span>
+        <pre>${esc(p.text)}</pre>${choices.length ? `<div class="mut">Choices: ${choices.map(esc).join(' / ')}</div>` : ''}${p.answer ? `<div class="mut">Answer: ${esc(p.answer)}</div>` : ''}${form}</div>`
+    }).join('')}`
   }
 
   const detail = async (id) => {
@@ -57,44 +129,56 @@ export function serve({ port, engine, ledger, config, core, log, status }) {
     const thread = ledger.thread(r.channel, r.root_ts)
     const revs = ledger.revisions(id)
     const by = await owner()
-    const enabled = c.workflowsInfo.filter(w => c.workflows.includes(w.id))
+    const s = ledger.self(id)
     let decide = ''
-    if (r.direction === 'in' && ['candidate', 'changes-requested'].includes(r.state)) {
-      const wf = r.workflow ?? enabled[0]?.id
-      const preview = submissionText({ ...r, approved_text: r.body }, { mySite: c.site, owner: by })
+    if (r.direction === 'in' && ['candidate', 'changes-requested'].includes(s?.state)) {
+      const preview = submissionText(r, { ...s, approved_text: r.body, approved_by: by, approved_revision: r.revision }, { mySite: c.site, scope: c.workflows, createProjects: !!c.createProjects })
       decide = `<h2>Decide</h2><div class="card">
-        ${enabled.length ? `<p>Suggested workflow: <b>${esc(wf)}</b><br><span class="mut">Why: ${esc(r.why ?? '')}</span></p>` : '<p class="err">No workflow is enabled for guild requests: <a href="/settings">Settings</a>.</p>'}
-        <form method="post" action="/request/${encodeURIComponent(id)}/accept"><input type="hidden" name="revision" value="${r.revision}">
-          <label class="mut">Workflow</label><select name="workflow">${enabled.map(w => `<option value="${esc(w.id)}"${w.id === wf ? ' selected' : ''}>${esc(w.id)} — ${esc(short(w.when || w.intent, 90))}</option>`).join('')}</select>
-          <p class="mut">${r.to_site === c.site ? 'Addressed to this site: Accept starts the run and says so in the thread.' : 'Open request: Accept posts an offer; the run starts only after the requester selects this site.'} Nothing has been submitted yet.</p>
-          <div class="mut">Text that would be submitted (revision ${r.revision}):</div><pre>${esc(preview)}</pre>
-          <div class="row"><button class="primary"${enabled.length ? '' : ' disabled'}>Accept</button></div></form>
-        <form method="post" action="/request/${encodeURIComponent(id)}/pass" style="margin-top:.5rem" class="row"><input name="reason" placeholder="Reason (optional, stays here)" style="max-width:24rem"><button>Pass</button></form></div>`
+        <p>Request revision <b>r${r.revision}</b> · ${esc(MODES[r.mode] ?? r.mode)}</p>
+        <p>Intake agent: <b>${esc(c.intake ?? '(none set: Settings)')}</b><br><span class="mut">It decides after your acceptance whether to answer directly, ask an enabled workflow${c.createProjects ? ' or propose a new project (which needs your second approval here)' : ''}.</span><br>
+        Permitted scope: ${c.workflows.length ? c.workflows.map(w => `<code>${esc(w)}</code>`).join(', ') : '<span class="mut">no workflow enabled (direct answers only)</span>'}${c.createProjects ? ' · may propose a new project' : ''}</p>
+        <form method="post" action="/request/${enc(id)}/accept"><input type="hidden" name="revision" value="${r.revision}">
+          <p class="mut">${r.mode === 'addressed' ? 'Addressed to this site: Accept says so in the thread and starts.' : r.mode === 'all' ? 'Open to all: Accept says so in the thread and starts at once, unless the requester closed recruitment first.' : 'Open, select one: Accept posts an offer; the run starts only after the requester selects this site.'} Nothing has been submitted yet; no agent has read the request.</p>
+          <input name="comment" placeholder="Optional comment, posted with the acceptance and kept with the approval">
+          <div class="mut" style="margin-top:.4rem">Text that would be submitted to the intake (revision r${r.revision}):</div><pre>${esc(preview)}</pre>
+          <div class="row"><button class="primary"${c.intake ? '' : ' disabled'}>Accept r${r.revision}</button></div></form>
+        <form method="post" action="/request/${enc(id)}/pass" style="margin-top:.5rem" class="row"><input name="reason" placeholder="Reason (optional, stays here)" style="max-width:24rem"><button>Pass</button></form></div>`
     }
-    if (r.direction === 'out' && ['posted', 'offered'].includes(r.state) && !r.selected_site) {
-      const offers = ledger.offers(id)
-      decide = `<h2>Offers</h2>${offers.map(o => `<div class="card"><b>${esc(o.site)}</b> <span class="mut">${slackTime(o.ts)}</span><pre>${esc(o.text)}</pre>
-        <form method="post" action="/request/${encodeURIComponent(id)}/select"><input type="hidden" name="site" value="${esc(o.site)}"><button class="primary">Select ${esc(o.site)}</button></form></div>`).join('') || '<div class="mut">No offer yet.</div>'}`
+    let own = ''
+    if (r.direction === 'in' && s && !['candidate', 'other-site'].includes(s.state)) {
+      const children = JSON.parse(s.children ?? '[]')
+      const [ws, wf, run] = (s.run_ref ?? '').split('/')
+      const myReps = ledger.reports(id).filter(x => x.pkey === SELF)
+      own = `<h2>This site's part</h2><div class="card"><div class="state st-${s.state}">${esc(STATE_TEXT[s.state] ?? s.state)}</div>
+        ${s.approved_by ? `<div class="mut">Approved by ${esc(s.approved_by)} at ${when(s.approved_at)}: revision r${s.approved_revision}${s.approval_via && s.approval_via !== 'page' ? ` (in Slack, ${esc(s.approval_via)})` : ' (on this page)'}${s.approval_comment ? `; comment: “${esc(s.approval_comment)}”` : ''}</div>` : ''}
+        ${s.intake ? `<div>Intake: <code>${esc(s.intake)}</code>${s.route ? ` · route: <b>${esc(s.route)}</b>` : ''}</div>${s.route_why ? `<div class="mut">Why: ${esc(s.route_why)}</div>` : ''}` : ''}
+        ${s.run_ref ? `<div>Run: <a href="${esc(core.runPage(ws, wf, run))}">${esc(s.run_ref)}</a> · ${esc(s.run_status ?? '')} <span class="mut">(receipt ${esc(s.receipt)})</span></div>` : ''}
+        ${children.length ? `<div>Delegated: ${children.map(ch => `${esc(ch.target ?? '')} → ${ch.page ? `<a href="${esc(ch.page)}">${esc(ch.ref)}</a>` : 'not yet bound'}${ch.state ? ` (${esc(ch.state)})` : ''}`).join('; ')}</div>` : ''}
+        ${s.submit_error ? `<div class="err">Submission: ${esc(s.submit_error)}</div>` : ''}
+        ${myReps.map(x => reportHtml(r, x)).join('')}
+        ${ledger.postsOf(id).filter(p => ledger.postFiles(p.key).length).map(p => `<div class="mut">Files of ${esc(p.kind)}:</div>${filesOfPost(p)}`).join('')}</div>`
     }
-    if (r.direction === 'out' && ['reported', 'changes-requested'].includes(r.state)) {
-      decide = `<h2>Report from ${esc(r.report_site)}</h2><div class="card"><pre>${esc(r.report_text)}</pre>
-        <form method="post" action="/request/${encodeURIComponent(id)}/ack" class="row"><input name="text" placeholder="Optional words (default: “Received — thanks”)" style="max-width:28rem"><button class="primary">Acknowledge</button></form>
-        <form method="post" action="/request/${encodeURIComponent(id)}/changes" class="row" style="margin-top:.4rem"><input name="text" placeholder="What should change" style="max-width:28rem"><button>Request changes</button></form></div>`
-    }
-    const canConfirm = r.direction === 'in' && ['offered', 'reported', 'changes-requested'].includes(r.state)
+    const canConfirm = r.direction === 'in' ? ['offered', 'reported', 'changes-requested'].includes(s?.state) : ledger.reports(id).some(x => !x.ack_ref)
+    const ob = engine.owner()
+    const isRequesterMsg = m => r.direction === 'in' ? m.user === r.author : ob && m.user === ob.user
+    const openReps = ledger.reports(id).filter(x => !x.ack_ref)
     const threadHtml = thread.map(m => `<tr><td class="mut">${slackTime(m.ts)}</td><td><b>${esc(m.user === engine.me.user ? `${c.site} (this site)` : m.user === r.author ? 'requester' : m.site ?? m.user)}</b>${m.kind && m.kind !== 'comment' ? ` <span class="mut">· ${esc(m.kind)}${m.site ? ` ${esc(m.site)}` : ''}</span>` : ''}${m.deleted ? ' <span class="mut">(deleted)</span>' : ''}<pre>${esc(m.text)}</pre>
-      ${canConfirm && m.user === r.author ? `<form method="post" action="/request/${encodeURIComponent(id)}/confirm" class="row"><input type="hidden" name="ts" value="${esc(m.ts)}">${r.state === 'offered' ? '<button name="as" value="selection">Read as selecting this site</button>' : '<button name="as" value="acknowledgement">Read as acknowledgement</button><button name="as" value="changes">Read as changes requested</button>'}</form>` : ''}</td></tr>`).join('')
-    const [ws, wf, run] = (r.run_ref ?? '').split('/')
-    return page(`Guild request`, `<h1>${r.direction === 'in' ? 'Guild request' : "This site's request"}</h1>
+      ${canConfirm && isRequesterMsg(m) && m.kind !== 'command' ? `<form method="post" action="/request/${enc(id)}/confirm" class="row"><input type="hidden" name="ts" value="${esc(m.ts)}">${r.direction === 'in' && s?.state === 'offered' ? '<button name="as" value="selection">Read as selecting this site</button>' : `${openReps.length > 1 || r.direction === 'out' ? `<select name="report" style="max-width:16rem">${openReps.map(x => `<option value="${esc(x.ts)}">report from ${esc(x.site)} ${slackTime(x.ts)}</option>`).join('')}</select>` : ''}<button name="as" value="acknowledgement">Read as acknowledgement</button><button name="as" value="changes">Read as changes requested</button>`}</form>` : ''}</td></tr>`).join('')
+    const cmds = ledger.commands(id)
+    const apps = ledger.approvals(id)
+    const close = r.direction === 'out' && r.mode !== 'addressed' && r.recruit !== 'closed'
+      ? `<form method="post" action="/request/${enc(id)}/close" class="row" style="margin-top:.4rem"><button>Close recruitment</button><span class="mut">Posts “Closed” in the thread: sites that have not accepted stop; accepted work still reports.</span></form>` : ''
+    return page('Guild request', `<h1>${r.direction === 'in' ? 'Guild request' : "This site's request"}</h1>
       <div class="card"><div class="state st-${r.state}">${esc(STATE_TEXT[r.state] ?? r.state)}</div>
-        <div class="mut">${r.direction === 'in' ? `Requester: ${esc(r.author_name ?? r.author)}${r.author_site ? ` (site ${esc(r.author_site)})` : ''} · ${r.to_site ? `addressed to ${esc(r.to_site)}` : 'open to any site'}` : `Posted by ${esc(r.author_name ?? c.site)}${r.to_site ? ` to ${esc(r.to_site)}` : ' (open)'}${r.selected_site ? ` · selected: ${esc(r.selected_site)}` : ''}`} · ${slackTime(r.root_ts)}${r.permalink ? ` · <a href="${esc(r.permalink)}">open in Slack</a>` : ''}</div>
-        <pre>${esc(r.body)}</pre>${revs.length > 1 ? `<div class="mut">Edited: revision ${r.revision} of ${revs.length}.</div>` : ''}
-        ${r.approved_by ? `<div class="mut">Approved by ${esc(r.approved_by)} at ${when(r.approved_at)}: revision ${r.approved_revision}, workflow ${esc(r.approved_workflow)}</div>` : ''}
-        ${r.run_ref ? `<div>Run: <a href="${esc(core.runPage(ws, wf, run))}">${esc(r.run_ref)}</a> · ${esc(r.run_status ?? '')} <span class="mut">(receipt ${esc(r.receipt)})</span></div>` : ''}
-        ${r.submit_error ? `<div class="err">Submission: ${esc(r.submit_error)}</div>` : ''}
-        ${r.notice_state && r.notice_state !== 'active' && r.notice_state !== 'withdrawn' ? `<div class="mut">Notice ${esc(r.notice_state)}</div>` : ''}</div>
-      ${decide}
+        <div class="mut">${esc(MODES[r.mode] ?? r.mode ?? '')}${r.mode !== 'addressed' ? ` · recruitment ${esc(r.recruit)}${r.close_ts ? ` ${slackTime(r.close_ts)}` : ''}` : ''}</div>
+        <div class="mut">${r.direction === 'in' ? `Requester: ${esc(r.author_name ?? r.author)}${r.author_site ? ` (site ${esc(r.author_site)})` : ''}${r.to_site ? ` · addressed to ${esc(r.to_site)}` : ''}` : `Posted by ${esc(r.posted_by ?? r.author_name ?? c.site)}${r.to_site ? ` to ${esc(r.to_site)}` : ''}`} · ${slackTime(r.root_ts)}${r.permalink ? ` · <a href="${esc(r.permalink)}">open in Slack</a>` : ''}</div>
+        <pre>${esc(r.body)}</pre>${revs.length > 1 ? `<div class="mut">Edited: revision r${r.revision} of ${revs.length}.</div>` : ''}
+        ${r.notice_state && r.notice_state !== 'active' && r.notice_state !== 'withdrawn' ? `<div class="mut">Notice ${esc(r.notice_state)}</div>` : ''}${close}</div>
+      ${decide}${own}${promptsHtml(r)}
+      ${r.direction === 'out' ? '<h2>Sites</h2>' : ledger.participants(id).some(p => p.pkey !== SELF) ? '<h2>Other sites in this thread</h2>' : ''}${participantsHtml(r, by)}
       <h2>Thread</h2>${thread.length ? `<table>${threadHtml}</table>` : '<div class="mut">No replies.</div>'}
+      ${apps.length ? `<h2>Approvals</h2><table>${apps.map(a => `<tr><td class="mut">${when(a.at)}</td><td>${esc(a.kind === 'proposal' ? `new-project proposal ${a.subject}` : `request ${a.subject}`)}: <b>${esc(a.decision)}</b> by ${esc(a.by)} <span class="mut">(${esc(a.via)})</span>${a.comment ? `<pre>${esc(a.comment)}</pre>` : ''}</td></tr>`).join('')}</table>` : ''}
+      ${cmds.length ? `<h2>Commands in Slack</h2><table>${cmds.map(x => `<tr><td class="mut">${slackTime(x.ts)}</td><td>${esc(x.user)} · ${esc(x.verb)}${x.target ? ` ${esc(x.target)}` : ''}: <b>${esc(x.outcome)}</b>${x.detail ? ` <span class="mut">${esc(x.detail)}</span>` : ''}</td></tr>`).join('')}</table>` : ''}
       <h2>Timeline</h2><table>${ledger.timeline(id).map(t => `<tr><td class="mut" style="white-space:nowrap">${when(t.at)}</td><td>${esc(t.what)}</td></tr>`).join('')}</table>`)
   }
 
@@ -104,14 +188,20 @@ export function serve({ port, engine, ledger, config, core, log, status }) {
     try { all = await core.intakeWorkflows() } catch (e) { msg += ` Workflows could not be read: ${e.message}` }
     let chans = []
     try { chans = await engine.slack.all('users.conversations', { types: 'public_channel,private_channel', exclude_archived: true }, 'channels') } catch (e) { msg += ` Channels: ${e.message}` }
+    const ob = engine.owner()
     return page('Guild settings', `<h1>Settings</h1>${msg ? `<p class="err">${esc(msg)}</p>` : ''}
       <form method="post" action="/settings" class="card">
         <label>Site name <span class="mut">(how this site is named in the guild channel: letters, digits, . _ -)</span><input name="site" value="${esc(c.site ?? '')}" required pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,63}"></label>
         <label style="display:block;margin-top:.6rem">Guild channel <span class="mut">(channels the bot was invited to)</span>
           <select name="channel">${chans.map(ch => `<option value="${esc(ch.id)}|${esc(ch.name)}"${ch.id === c.channel ? ' selected' : ''}>#${esc(ch.name)}</option>`).join('') || '<option value="">(invite the bot to the guild channel first)</option>'}</select></label>
-        <p>Workflows guild requests may be submitted to <span class="mut">(each also needs the <code>agguild</code> submitter in submitters.json)</span></p>
-        ${all.map(w => `<label style="display:block"><input type="checkbox" name="wf" value="${esc(w.id)}" style="width:auto"${c.workflows.includes(w.id) ? ' checked' : ''}> <b>${esc(w.id)}</b> <span class="mut">${esc(short(w.when || w.intent, 140))}</span></label>`).join('')}
-        <div class="row" style="margin-top:.6rem"><button class="primary">Save</button></div></form>`)
+        <label style="display:block;margin-top:.6rem">Intake agent <span class="mut">(the workflow an accepted request is submitted to; it also needs the <code>agguild</code> submitter in submitters.json)</span>
+          <select name="intake">${all.map(w => `<option value="${esc(w.id)}"${w.id === c.intake ? ' selected' : ''}>${esc(w.id)} — ${esc(short(w.when || w.intent, 80))}</option>`).join('')}</select></label>
+        <p>Workflows the intake may ask for guild work <span class="mut">(the permitted scope the owner sees before accepting)</span></p>
+        ${all.filter(w => w.id !== c.intake).map(w => `<label style="display:block"><input type="checkbox" name="wf" value="${esc(w.id)}" style="width:auto"${c.workflows.includes(w.id) ? ' checked' : ''}> <b>${esc(w.id)}</b> <span class="mut">${esc(short(w.when || w.intent, 140))}</span></label>`).join('')}
+        <label style="display:block;margin-top:.6rem"><input type="checkbox" name="createProjects" value="1" style="width:auto"${c.createProjects ? ' checked' : ''}> The intake may propose a new project when none fits <span class="mut">(created only after your second approval on the request's page)</span></label>
+        <div class="row" style="margin-top:.6rem"><button class="primary">Save</button></div></form>
+      <h2>Owner in Slack</h2><div class="card">${ob ? `Slack member <b>${esc(ob.user)}</b> in workspace <b>${esc(ob.team)}</b> acts for <b>${esc(ob.person)}</b> (since ${when(ob.since)}). Commands they post to <code>@${esc(engine.me.name ?? 'this bot')}</code> in a request's thread count; earlier messages never do.` : 'No owner is registered: requests are decided on this page only.'}
+        <div class="mut" style="margin-top:.4rem">Set, replace or remove it on this host only: <code>node service/owner.mjs set --team ${esc(engine.me.team ?? 'T…')} --user U… [--person …]</code> · <code>node service/owner.mjs remove</code> (run in the service's checkout; guide/setup.md).</div></div>`)
   }
 
   const json = (res, code, body) => { res.writeHead(code, { 'content-type': 'application/json', 'access-control-allow-origin': '*' }); res.end(JSON.stringify(body)) }
@@ -129,7 +219,18 @@ export function serve({ port, engine, ledger, config, core, log, status }) {
         if (p === '/settings') return html(res, 200, await settings())
         if (p === '/api/requests') return json(res, 200, { site: config.get().site, requests: ledger.requests(), undelivered: ledger.undelivered() })
         let m
-        if ((m = /^\/api\/requests\/([^/]+)$/.exec(p))) { const id = decodeURIComponent(m[1]); const r = ledger.request(id); return r ? json(res, 200, { request: r, thread: ledger.thread(r.channel, r.root_ts), timeline: ledger.timeline(id), posts: ledger.postsOf(id), offers: ledger.offers(id) }) : json(res, 404, { error: 'no such request' }) }
+        if ((m = /^\/api\/requests\/([^/]+)$/.exec(p))) {
+          const id = decodeURIComponent(m[1]); const r = ledger.request(id)
+          return r ? json(res, 200, { request: r, participants: ledger.participants(id), reports: ledger.reports(id), files: ledger.files(id), prompts: ledger.prompts(id), approvals: ledger.approvals(id), commands: ledger.commands(id), thread: ledger.thread(r.channel, r.root_ts), timeline: ledger.timeline(id), posts: ledger.postsOf(id).map(x => ({ ...x, files: ledger.postFiles(x.key) })) }) : json(res, 404, { error: 'no such request' })
+        }
+        if ((m = /^\/request\/([^/]+)\/file\/([^/]+)$/.exec(p))) {
+          const f = ledger.file(decodeURIComponent(m[2]))
+          if (!f || f.request_id !== decodeURIComponent(m[1]) || f.state !== 'stored') return html(res, 404, page('Not found', '<p>No such file here (yet).</p>'))
+          const root = resolve(dataDir, 'files'), abs = resolve(root, f.path)
+          if (!abs.startsWith(root + sep)) return html(res, 404, page('Not found', '<p>No such file.</p>'))
+          res.writeHead(200, { 'content-type': f.mimetype ?? 'application/octet-stream', 'content-length': statSync(abs).size, 'content-disposition': `attachment; filename*=UTF-8''${enc(f.name)}` })
+          return createReadStream(abs).pipe(res)
+        }
         if ((m = /^\/request\/([^/]+)$/.exec(p))) { const h = await detail(decodeURIComponent(m[1])); return h ? html(res, 200, h) : html(res, 404, page('Not found', '<p>No such request here.</p>')) }
         return html(res, 404, page('Not found', '<p>Nothing here.</p>'))
       }
@@ -141,25 +242,29 @@ export function serve({ port, engine, ledger, config, core, log, status }) {
       const back = (to, body) => wantsJson ? json(res, 200, body ?? { ok: true }) : (res.writeHead(303, { location: to }), res.end())
       if (p === '/settings') {
         const [channel, channelName] = (f.channel ?? '').split('|')
-        const workflows = form.getAll('wf')
+        const workflows = Array.isArray(f.workflows) ? f.workflows : form.getAll('wf')
         const all = await core.intakeWorkflows().catch(() => config.get().workflowsInfo)
-        config.save({ site: (f.site ?? '').trim().toLowerCase() || null, ...(channel ? { channel, channelName } : {}), workflows, workflowsInfo: all.filter(w => workflows.includes(w.id)) })
-        log(`settings saved by ${by}: site ${config.get().site}, channel ${config.get().channel}, workflows ${workflows.join(', ')}`)
+        config.save({ site: (f.site ?? '').trim().toLowerCase() || null, ...(channel ? { channel, channelName } : {}), intake: f.intake || null, workflows: workflows.filter(w => w !== f.intake), workflowsInfo: all.filter(w => workflows.includes(w.id)), createProjects: f.createProjects === '1' || f.createProjects === true })
+        log(`settings saved by ${by}: site ${config.get().site}, channel ${config.get().channel}, intake ${config.get().intake}, workflows ${config.get().workflows.join(', ')}, new projects ${config.get().createProjects}`)
         engine.reconcile().catch(e => log(`reconcile: ${e.message}`))
         return back('/settings')
       }
-      if (p === '/api/requests') { const r = await engine.postRequest({ text: f.text, to: f.to, by }); return back('/', { post: r }) }
+      if (p === '/api/requests') { const r = await engine.postRequest({ text: f.text, to: f.mode === 'addressed' || (!f.mode && f.to) ? f.to : null, mode: f.mode, by }); return back('/', { post: r }) }
       let m
-      if ((m = /^\/(?:api\/)?requests?\/([^/]+)\/(accept|pass|select|ack|changes|confirm)$/.exec(p))) {
+      if ((m = /^\/posts\/([^/]+)\/files\/(\d+)\/retry$/.exec(p))) { const k = decodeURIComponent(m[1]); await engine.retryFile(k, m[2]); const post = ledger.post(k); return back(post?.request_id ? `/request/${enc(post.request_id)}` : '/') }
+      if ((m = /^\/(?:api\/)?requests?\/([^/]+)\/(accept|pass|select|ack|changes|confirm|close|answer)$/.exec(p))) {
         const id = decodeURIComponent(m[1])
         const act = m[2]
-        if (act === 'accept') await engine.accept(id, { revision: f.revision, workflow: f.workflow, by })
+        let out = null
+        if (act === 'accept') out = await engine.accept(id, { revision: f.revision, by, comment: f.comment?.trim() || null, via: 'page' })
         if (act === 'pass') await engine.pass(id, { by, reason: f.reason })
-        if (act === 'select') await engine.select(id, { site: f.site, by })
-        if (act === 'ack') await engine.acknowledge(id, { by, text: f.text })
-        if (act === 'changes') await engine.requestChanges(id, { by, text: f.text })
-        if (act === 'confirm') await engine.confirm(id, { ts: f.ts, as: f.as, by })
-        return back(`/request/${encodeURIComponent(id)}`, { request: ledger.request(id) })
+        if (act === 'select') await engine.select(id, { site: f.site, pkey: f.pkey, by })
+        if (act === 'ack') out = await engine.acknowledge(id, { report: f.report, by, text: f.text })
+        if (act === 'changes') await engine.requestChanges(id, { report: f.report, by, text: f.text })
+        if (act === 'confirm') await engine.confirm(id, { ts: f.ts, as: f.as, by, report: f.report })
+        if (act === 'close') await engine.close(id, { by })
+        if (act === 'answer') out = await engine.answerOnPage(id, f.prompt, { text: f.text, decision: f.decision, by })
+        return back(`/request/${enc(id)}`, { request: ledger.request(id), result: out })
       }
       return json(res, 404, { error: 'no such action' })
     } catch (e) {

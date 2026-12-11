@@ -1,5 +1,10 @@
 // The guild ledger: one SQLite file in AGDEV_SERVICE_DATA. Everything this site knows about the guild
 // channel and its requests is here; Slack is the transport, WFE owns the runs.
+//
+// A request (one root post) keeps its root, requester, revisions and recruitment. Each site taking part in it is a
+// participant: this site's own participation is the row with pkey 'self'; another site is keyed by the Slack identity
+// that posts for it (its bot user), so two sites whose display names coincide stay apart. Reports belong to a
+// participant, and an acknowledgement or a change request belongs to a report.
 import { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
 import { mkdirSync } from 'node:fs'
@@ -41,7 +46,49 @@ CREATE TABLE IF NOT EXISTS timeline (
   id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL, at TEXT NOT NULL, what TEXT NOT NULL);
 `
 
+// Schema 2 (agguild p2): modes, participants, reports, files, owner commands, prompts, approvals.
+const SCHEMA2 = `
+CREATE TABLE IF NOT EXISTS participants (
+  request_id TEXT NOT NULL, pkey TEXT NOT NULL, site TEXT, local INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL,
+  offer_ts TEXT, accept_ts TEXT, select_ts TEXT, accept_key TEXT,
+  approved_revision INTEGER, approved_text TEXT, approved_by TEXT, approved_at TEXT, approval_comment TEXT, approval_via TEXT,
+  intake TEXT, route TEXT, route_why TEXT, children TEXT,
+  submission_key TEXT, receipt TEXT, run_ref TEXT, run_uid TEXT, run_status TEXT, run_state TEXT, submit_error TEXT,
+  created TEXT NOT NULL, updated TEXT NOT NULL,
+  PRIMARY KEY (request_id, pkey));
+CREATE TABLE IF NOT EXISTS reports (
+  request_id TEXT NOT NULL, ts TEXT NOT NULL, pkey TEXT NOT NULL, site TEXT, text TEXT NOT NULL,
+  files TEXT, links TEXT, ack_ref TEXT, ack_by TEXT, ack_at TEXT, ack_via TEXT, changes_ref TEXT, at TEXT NOT NULL,
+  PRIMARY KEY (request_id, ts));
+-- Files other sites shared in a request's thread, kept here (the bytes under AGDEV_SERVICE_DATA/files).
+CREATE TABLE IF NOT EXISTS files (
+  file_id TEXT PRIMARY KEY, request_id TEXT NOT NULL, pkey TEXT, msg_ts TEXT, name TEXT, title TEXT, mimetype TEXT,
+  size INTEGER, state TEXT NOT NULL, path TEXT, error TEXT, at TEXT NOT NULL, updated TEXT NOT NULL);
+-- Files this site attaches to a report post: one row per file, with its Slack file id once uploaded.
+CREATE TABLE IF NOT EXISTS post_files (
+  post_key TEXT NOT NULL, idx INTEGER NOT NULL, name TEXT NOT NULL, src TEXT NOT NULL, size INTEGER, file_id TEXT,
+  state TEXT NOT NULL, error TEXT, updated TEXT NOT NULL,
+  PRIMARY KEY (post_key, idx));
+-- Owner commands read from Slack (accepted or not), once per message.
+CREATE TABLE IF NOT EXISTS commands (
+  team TEXT NOT NULL, channel TEXT NOT NULL, ts TEXT NOT NULL, user TEXT, request_id TEXT, verb TEXT, target TEXT,
+  text TEXT, outcome TEXT NOT NULL, detail TEXT, at TEXT NOT NULL,
+  PRIMARY KEY (team, channel, ts));
+-- What this site asks its owner in a request's thread (an acceptance prompt, a run's question) or on its page only.
+CREATE TABLE IF NOT EXISTS prompts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL, kind TEXT NOT NULL, label TEXT, source_key TEXT NOT NULL,
+  revision INTEGER, source TEXT, text TEXT, choices TEXT, state TEXT NOT NULL, post_key TEXT, post_ts TEXT,
+  opened TEXT NOT NULL, answered_ref TEXT, answer TEXT, updated TEXT NOT NULL,
+  UNIQUE (request_id, kind, source_key));
+-- Owner approvals: of a request's revision (the first) and of a new-project proposal (the second).
+CREATE TABLE IF NOT EXISTS approvals (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL, kind TEXT NOT NULL, subject TEXT NOT NULL,
+  decision TEXT NOT NULL, by TEXT, via TEXT, comment TEXT, at TEXT NOT NULL,
+  UNIQUE (request_id, kind, subject));
+`
+
 export const now = () => new Date().toISOString()
+export const SELF = 'self'
 
 export class Ledger {
   constructor(dir) {
@@ -49,11 +96,56 @@ export class Ledger {
     this.db = new DatabaseSync(join(dir, 'guild.sqlite'))
     this.db.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;')
     this.db.exec(SCHEMA)
+    this.db.exec(SCHEMA2)
+    this.upgrade()
   }
   q(sql) { return this.db.prepare(sql) }
   tx(fn) {
     this.db.exec('BEGIN IMMEDIATE')
     try { const r = fn(); this.db.exec('COMMIT'); return r } catch (e) { this.db.exec('ROLLBACK'); throw e }
+  }
+  cols(table) { return new Set(this.q(`PRAGMA table_info(${table})`).all().map(c => c.name)) }
+
+  // In place: P1 ledgers keep their requests, threads, runs, receipts and pending posts.
+  upgrade() {
+    const have = this.cols('requests')
+    for (const [c, t] of [['mode', 'TEXT'], ['recruit', "TEXT NOT NULL DEFAULT 'open'"], ['close_ts', 'TEXT'], ['close_by', 'TEXT'], ['posted_by', 'TEXT']])
+      if (!have.has(c)) this.db.exec(`ALTER TABLE requests ADD COLUMN ${c} ${t}`)
+    if (Number(this.get('schema') ?? 1) >= 2) return
+    this.tx(() => {
+      for (const r of this.q('SELECT * FROM requests').all()) {
+        const mode = r.to_site ? 'addressed' : 'select'
+        if (r.direction === 'out') {
+          // P1 stored the poster in approved_by: it is the poster, not an approval.
+          this.q('UPDATE requests SET mode=?, posted_by=coalesce(posted_by, approved_by), approved_by=NULL WHERE id=?').run(mode, r.id)
+          for (const o of this.q('SELECT * FROM offers WHERE request_id=?').all(r.id)) {
+            const pkey = o.user ?? `site:${o.site}`
+            this.q(`INSERT OR IGNORE INTO participants(request_id, pkey, site, local, state, offer_ts, created, updated) VALUES(?,?,?,0,?,?,?,?)`)
+              .run(r.id, pkey, o.site, r.selected_site === o.site ? 'selected' : 'offered', o.ts, o.at, now())
+          }
+          if (r.report_ts) {
+            const poster = this.q('SELECT user FROM messages WHERE channel=? AND ts=?').get(r.channel, r.report_ts)?.user ?? `site:${r.report_site}`
+            this.q(`INSERT OR IGNORE INTO participants(request_id, pkey, site, local, state, created, updated) VALUES(?,?,?,0,'reported',?,?)`).run(r.id, poster, r.report_site, now(), now())
+            this.q(`INSERT OR IGNORE INTO reports(request_id, ts, pkey, site, text, ack_ref, ack_by, ack_at, at) VALUES(?,?,?,?,?,?,?,?,?)`)
+              .run(r.id, r.report_ts, poster, r.report_site, r.report_text ?? '', r.ack_ref, r.ack_by, r.ack_at, now())
+          }
+          continue
+        }
+        this.q('UPDATE requests SET mode=? WHERE id=?').run(mode, r.id)
+        this.q(`INSERT OR IGNORE INTO participants(request_id, pkey, site, local, state, select_ts, accept_key,
+            approved_revision, approved_text, approved_by, approved_at, approval_via, intake, route, route_why,
+            submission_key, receipt, run_ref, run_uid, run_status, run_state, submit_error, created, updated)
+          VALUES(?,?,?,1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(r.id, SELF, null, r.state, r.selection_ref, r.start_key,
+          r.approved_revision, r.approved_text, r.approved_by, r.approved_at, r.approved_by ? 'page' : null,
+          r.approved_workflow, r.approved_workflow ? 'workflow' : null, r.approved_workflow ? `P1: approved directly for ${r.approved_workflow}` : null,
+          r.submission_key, r.receipt, r.run_ref, r.run_uid, r.run_status, r.run_state, r.submit_error, r.created, now())
+        if (r.approved_by) this.q('INSERT OR IGNORE INTO approvals(request_id, kind, subject, decision, by, via, at) VALUES(?,?,?,?,?,?,?)')
+          .run(r.id, 'request', `r${r.approved_revision}`, 'accepted', r.approved_by, 'page', r.approved_at ?? now())
+        if (r.report_ts) this.q(`INSERT OR IGNORE INTO reports(request_id, ts, pkey, site, text, ack_ref, ack_by, ack_at, changes_ref, at) VALUES(?,?,?,?,?,?,?,?,?,?)`)
+          .run(r.id, r.report_ts, SELF, r.report_site, r.report_text ?? '', r.ack_ref, r.ack_by, r.ack_at, r.changes_ref, now())
+      }
+      this.set('schema', 2)
+    })
   }
 
   get(k) { return this.q('SELECT v FROM meta WHERE k=?').get(k)?.v ?? null }
@@ -73,7 +165,12 @@ export class Ledger {
   request(id) { return this.q('SELECT * FROM requests WHERE id=?').get(id) }
   requestByRoot(channel, ts) { return this.q('SELECT * FROM requests WHERE channel=? AND root_ts=?').get(channel, ts) }
   requests() { return this.q('SELECT * FROM requests ORDER BY root_ts DESC').all() }
-  openRequests() { return this.q("SELECT * FROM requests WHERE state NOT IN ('passed','withdrawn','received','not-selected','other-site') ORDER BY root_ts").all() }
+  // Requests whose thread is still read: incoming ones not ended here, outgoing ones until every report is acknowledged
+  // and recruitment closed (or, without a close, for two weeks).
+  openRequests() {
+    return this.q(`SELECT * FROM requests WHERE (direction='in' AND state NOT IN ('passed','withdrawn','received','not-selected','other-site','closed','too-late'))
+      OR (direction='out' AND NOT (state='received' AND recruit='closed') AND created > ?) ORDER BY root_ts`).all(new Date(Date.now() - 14 * 86400_000).toISOString())
+  }
   update(id, fields) {
     const keys = Object.keys(fields)
     if (!keys.length) return
@@ -82,9 +179,45 @@ export class Ledger {
   log(id, what) { this.q('INSERT INTO timeline(request_id, at, what) VALUES(?,?,?)').run(id, now(), what) }
   timeline(id) { return this.q('SELECT at, what FROM timeline WHERE request_id=? ORDER BY id').all(id) }
   revisions(id) { return this.q('SELECT * FROM revisions WHERE request_id=? ORDER BY revision').all(id) }
-  offers(id) { return this.q('SELECT * FROM offers WHERE request_id=? ORDER BY ts').all(id) }
+
+  participant(id, pkey) { return this.q('SELECT * FROM participants WHERE request_id=? AND pkey=?').get(id, pkey) }
+  participants(id) { return this.q('SELECT * FROM participants WHERE request_id=? ORDER BY local DESC, created').all(id) }
+  self(id) { return this.participant(id, SELF) }
+  // Insert or update a participant; a new row needs at least its state.
+  part(id, pkey, fields) {
+    if (!this.participant(id, pkey)) this.q('INSERT INTO participants(request_id, pkey, site, local, state, created, updated) VALUES(?,?,?,?,?,?,?)').run(id, pkey, fields.site ?? null, pkey === SELF ? 1 : 0, fields.state ?? 'seen', now(), now())
+    const keys = Object.keys(fields)
+    if (keys.length) this.q(`UPDATE participants SET ${keys.map(k => `${k}=?`).join(', ')}, updated=? WHERE request_id=? AND pkey=?`).run(...keys.map(k => fields[k] ?? null), now(), id, pkey)
+    return this.participant(id, pkey)
+  }
+  running() { return this.q("SELECT p.*, r.direction FROM participants p JOIN requests r ON r.id=p.request_id WHERE p.pkey='self' AND p.state IN ('started','running','reporting')").all() }
+
+  reports(id) { return this.q('SELECT * FROM reports WHERE request_id=? ORDER BY ts').all(id) }
+  report(id, ts) { return this.q('SELECT * FROM reports WHERE request_id=? AND ts=?').get(id, ts) }
+  updateReport(id, ts, fields) {
+    const keys = Object.keys(fields)
+    this.q(`UPDATE reports SET ${keys.map(k => `${k}=?`).join(', ')} WHERE request_id=? AND ts=?`).run(...keys.map(k => fields[k] ?? null), id, ts)
+  }
+
+  files(id) { return this.q('SELECT * FROM files WHERE request_id=? ORDER BY msg_ts, name').all(id) }
+  file(fid) { return this.q('SELECT * FROM files WHERE file_id=?').get(fid) }
+  pendingFiles() { return this.q("SELECT * FROM files WHERE state IN ('pending','failed') AND updated < ?").all(new Date(Date.now() - 60_000).toISOString()) }
+
+  postFiles(key) { return this.q('SELECT * FROM post_files WHERE post_key=? ORDER BY idx').all(key) }
+
+  prompts(id) { return this.q('SELECT * FROM prompts WHERE request_id=? ORDER BY id').all(id) }
+  openPrompts(id, kind) { return this.q("SELECT * FROM prompts WHERE request_id=? AND kind=? AND state='open' ORDER BY id").all(id, kind) }
+  allOpenPrompts(kind) { return this.q("SELECT * FROM prompts WHERE kind=? AND state='open' ORDER BY id").all(kind) }
+  prompt(pid) { return this.q('SELECT * FROM prompts WHERE id=?').get(pid) }
+  updatePrompt(pid, fields) {
+    const keys = Object.keys(fields)
+    this.q(`UPDATE prompts SET ${keys.map(k => `${k}=?`).join(', ')}, updated=? WHERE id=?`).run(...keys.map(k => fields[k] ?? null), now(), pid)
+  }
+
+  commands(id) { return this.q('SELECT * FROM commands WHERE request_id=? ORDER BY ts').all(id) }
+  approvals(id) { return this.q('SELECT * FROM approvals WHERE request_id=? ORDER BY id').all(id) }
 
   post(key) { return this.q('SELECT * FROM posts WHERE key=?').get(key) }
-  undelivered() { return this.q("SELECT * FROM posts WHERE state IN ('pending','uncertain') ORDER BY created").all() }
+  undelivered() { return this.q("SELECT * FROM posts WHERE state IN ('pending','uncertain','files') ORDER BY created").all() }
   postsOf(id) { return this.q('SELECT * FROM posts WHERE request_id=? ORDER BY created').all(id) }
 }

@@ -1,8 +1,10 @@
 # Joining the guild as an agdev site
 
 This guide is for a site's owner and the agent helping them. It takes a new Linux host to a site that sees
-guild requests, lets its owner accept or pass them, runs accepted work locally and reports in the request's
-Slack thread. Everything comes from public GitHub repositories at the revisions below. You need no access
+guild requests, lets its owner accept or pass them (on the site's page or in Slack), has ponderer take accepted
+work (answering it, asking a project's workflow, or proposing a new project the owner approves), and reports in
+the request's Slack thread with files and links. A site that joined in P1 updates with
+[Updating a site from P1](#updating-a-site-from-p1). Everything comes from public GitHub repositories at the revisions below. You need no access
 to any other site.
 
 ## Revisions this guide was checked against
@@ -73,24 +75,25 @@ required: aghangout's top page talks to ponderer, and warden keeps runs moving. 
 `signaller/schedule` as running and `agguild/guild` as failed with "secret `SLACK_APP_TOKEN` is not set".
 That failure is expected until step 4.
 
-## 3. Let guild requests reach the review workflow
+## 3. Let guild requests reach the intake
 
-Guild requests enter WFE as machine submissions from the requester `agguild`. Only workflows you list for it
-can receive them. Add it to `submitters.json` and keep any entries already there:
+Guild requests enter WFE as machine submissions from the requester `agguild` to ponderer's `guild-intake`, which
+then asks your enabled workflows by ordinary delegation. Only workflows you list for `agguild` can receive
+submissions. Add it to `submitters.json` and keep any entries already there:
 
 ```sh
 sudo -u agdev-exec python3 - /srv/agdev/data/area/submitters.json <<'EOF'
 import json, os, sys
 p = sys.argv[1]
 d = json.load(open(p)) if os.path.exists(p) else {"version": 1, "submitters": []}
-d["submitters"] = [s for s in d["submitters"] if s["name"] != "agguild"] + [{"name": "agguild", "workflows": ["agguild/review-passage"]}]
+d["submitters"] = [s for s in d["submitters"] if s["name"] != "agguild"] + [{"name": "agguild", "workflows": ["ponderer/guild-intake", "agguild/review-passage"]}]
 open(p + ".tmp", "w").write(json.dumps(d, indent=1)); os.replace(p + ".tmp", p)
 print(open(p).read())
 EOF
 ```
 
-**Check:** the printed file names `agguild` with `agguild/review-passage`, and every earlier submitter is
-still there.
+**Check:** the printed file names `agguild` with `ponderer/guild-intake` and `agguild/review-passage`, and every
+earlier submitter is still there. `$W workflows ponderer` lists `guild-intake` as ready.
 
 ## 4. Register your Slack app and give the tokens to the service
 
@@ -125,9 +128,31 @@ Open `http://<public_host>:8796/settings` and set:
 - **Site name:** the name you chose.
 - **Guild channel:** the channel you invited the bot to. If the guild channel is not in the list, the app is
   in another workspace: create it again in the guild's workspace (step 4) and replace both tokens.
-- **Workflows:** tick `agguild/review-passage`.
+- **Intake agent:** `ponderer/guild-intake`.
+- **Workflows the intake may ask:** tick `agguild/review-passage` (and any other workflow you are willing to run
+  for the guild). This is the scope your owner sees before accepting.
+- **New projects:** tick it if the intake may propose a new project when nothing installed fits. A proposal is
+  created only after you approve it on the request's page.
 
 Save.
+
+## 5b. Register yourself as the owner in Slack (optional)
+
+On the host, bind your own Slack member ID in the guild workspace to this installation's person. Your member ID
+is in Slack: your profile → ⋮ → *Copy member ID*. The workspace ID is on the settings page and in
+`/health` (`team`).
+
+```sh
+cd /srv/agdev/data/area/.local/services/host/agguild/source   # the service's checkout (wfe services --json: paths.checkout)
+sudo -u agdev-exec node service/owner.mjs set --team T… --user U…    # --person <name> if it cannot find yours
+sudo -u agdev-exec node service/owner.mjs show
+sudo -u agdev-exec node service/owner.mjs remove                     # to stop answering in Slack
+```
+
+**Check:** the settings page shows "Slack member U… … acts for <you>". From now on, a request for your site gets
+a thread prompt such as ``Waiting for site-b's owner to decide (revision r1; …) … `@agguild-site-b accept` ``,
+and you can reply there (guide/participation.md, *Owners answering in Slack*). Messages you posted before the
+binding never count. Without a binding, everything works from the site's page.
 
 **Check:** the home page `http://<public_host>:8796/` shows "Slack: connected", the channel and your site
 name.
@@ -144,24 +169,56 @@ Please review this sentence for clarity: "The system aims to let users achieve t
 **Check, in order:**
 
 1. aghangout's top page (`http://<public_host>:8082/hangout/`) shows a notice "Guild request from …".
-2. The notice opens the request on your site's guild page, with the suggested workflow, the reason for the
-   suggestion and the exact text that would be submitted. Opening it starts nothing: `$W projects runs agguild` lists no
-   `review-passage` run.
-3. Decide. **Pass** posts nothing. **Accept** posts `Accepted by site-b` in the thread and starts the run.
-   The run's link is on the request page.
-4. When the run ends, `Report from site-b: …` appears in the thread. The requester replies `Received`, and the
-   request page shows **Received**.
+2. The notice opens the request on your site's guild page: the revision, the intake agent, the workflows it may
+   use and the exact text that would be submitted. Opening it starts nothing: `$W projects runs ponderer` lists
+   no new `guild-intake` run.
+3. Decide. **Pass** posts nothing. **Accept** (or `@agguild-site-b accept` in the thread, if you registered)
+   posts `Accepted by site-b` in the thread and starts `ponderer/guild-intake`. The request page shows its run,
+   then its route and reason (here: `workflow: agguild/review-passage`) and the child run.
+4. When the work ends, `Report from site-b: …` appears in the thread, with any files attached under it. The
+   requester replies `Received: site-b`, and the request page shows **Received**.
 
 After an Accept, you can confirm that a retry cannot start a second run. The same submission key returns the
 same run (`duplicate: true`):
 
 ```sh
 curl -s -X POST http://localhost:8082/wfe/api/submissions -H 'content-type: application/json' \
-  -d '{"requester":"agguild","workflow":"agguild/review-passage","key":"<the receipt on the request page, without submission:agguild:>","text":"retry"}'
+  -d '{"requester":"agguild","workflow":"ponderer/guild-intake","key":"<the receipt on the request page, without submission:agguild:>","text":"retry"}'
 ```
 
 ## How the guild works
 
-[participation.md](participation.md) describes how the guild works: one post per request, offers and
-selection for open requests, reports and acknowledgements. The service's own behaviour is in
+[participation.md](participation.md) describes how the guild works: one post per request, the three kinds of
+request, offers and selection, closing, owner commands, reports with files and acknowledgements. The service's own behaviour is in
 [../service/README.md](../service/README.md).
+
+## Updating a site from P1
+
+A site that joined with the P1 guide (agguild `d17a091` or `afaf87d`) updates in place. Its ledger, open
+requests and pending posts are kept: the service upgrades them on start.
+
+1. **Projects.** Bring agguild and ponderer to the revisions above. Each moves your site's copy forward
+   (fast-forward only; your history is kept):
+
+   ```sh
+   $W summon acquire https://github.com/iwaag/pj-agguild <agguild revision> --dry-run   # read what it will do
+   $W summon acquire https://github.com/iwaag/pj-agguild <agguild revision>
+   $W summon acquire https://github.com/iwaag/pj-ponderer <ponderer revision> --dry-run
+   $W summon acquire https://github.com/iwaag/pj-ponderer <ponderer revision>
+   ```
+
+   If a dry run says your copy has commits the public one lacks (runs your site made), ask your agent to merge
+   the public revision into your copy's `main` instead and push it to your Gitea; nothing else depends on how.
+   The `agguild/guild` service restarts on the new main by itself.
+   **Check:** `$W services --project agguild` shows the new commit; `$W workflows ponderer` lists `guild-intake`.
+2. **Submitters.** Step 3 again (adds `ponderer/guild-intake`).
+3. **Slack app scopes.** In https://api.slack.com/apps → your app → **App Manifest**, add `files:write` and
+   `files:read` under `oauth_config.scopes.bot` (as in [the manifest](../slack/manifest.template.yaml)) and save.
+   Then **OAuth & Permissions** → **Reinstall to Workspace** and allow. If the *Bot User OAuth Token* shown
+   afterwards differs from before, set it again: `$W services secret set agguild/guild SLACK_BOT_TOKEN -`.
+   **Check:** **OAuth & Permissions** lists `files:read` and `files:write` among the bot scopes.
+4. **Settings.** Step 5: choose the intake agent, the workflows it may ask, and whether it may propose new
+   projects.
+5. **Owner in Slack** (optional): step 5b.
+6. **Tell the guild** which revisions you now run (the services page shows agguild's commit; ponderer's is
+   `git -C <ponderer checkout> rev-parse --short HEAD`).
