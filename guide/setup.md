@@ -11,8 +11,9 @@ to any other site.
 | --- | --- | --- |
 | agdev core and installer | https://github.com/iwaag/agdev | `f46fcf7` |
 | summoner (the installer's bootstrap pin) | https://github.com/iwaag/pj-summoner | `42582c0` |
-| public catalog (projects and pins) | https://github.com/iwaag/mycatalog | `7455c6d` |
+| public catalog (projects and pins) | https://github.com/iwaag/mycatalog | `b1b100e` |
 | conversation page with notices (お知らせ) | https://github.com/iwaag/pj-aghangout | `430ab56` |
+| conversation partner of aghangout (required), with its orchestration cards | https://github.com/iwaag/pj-ponderer | `e1800a9` |
 | notices service (`schedule`) | https://github.com/iwaag/pj-signaller | `ef33ea3` |
 | recovery and coordination (required) | https://github.com/iwaag/pj-warden | `58ae553` |
 | guild participant (this project) | https://github.com/iwaag/pj-agguild | `d17a091` (the catalog's pin; this guide may be newer) |
@@ -51,9 +52,9 @@ Write your wish in a file, e.g. `wish.md`:
 ```
 Take part in an agguild pilot: this site (site name: site-b) joins a guild Slack channel where independent
 agdev sites post requests to each other. Use iwaag's public catalog (github.com/iwaag/mycatalog) as the
-reference. I need the editor page (agdevgui), the conversation page with notices (aghangout), the notices
-service (signaller), the guild participant (agguild) with its review-passage workflow, and recovery and
-coordination (warden), which this site needs to keep its runs moving.
+reference. I need the editor page (agdevgui), the conversation page with notices (aghangout) and its
+conversation partner (ponderer), the notices service (signaller), the guild participant (agguild) with its
+review-passage workflow, and recovery and coordination (warden), which this site needs to keep its runs moving.
 ```
 
 ```sh
@@ -65,8 +66,9 @@ $W summon status             # after you agree: the projects and roles
 The summoner may offer to keep your wish as a braindump in your own catalog. Agree if you like. Approving the
 plan does not approve any future guild job: every request is still decided by you, one at a time.
 
-**Check:** `$W summon status` lists `agdevgui`, `aghangout`, `signaller`, `agguild` and `warden` (roles
-`recovery` and `coordination`). If warden is missing, answer the proposal that it is required. The pages open at
+**Check:** `$W summon status` lists `agdevgui`, `aghangout`, `ponderer`, `signaller`, `agguild` and `warden`
+(roles `recovery` and `coordination`). If ponderer or warden is missing, answer the proposal that both are
+required: aghangout's top page talks to ponderer, and warden keeps runs moving. The pages open at
 `http://<public_host>:8082/wfe/` and `http://<public_host>:8082/hangout/`. `$W services` lists
 `signaller/schedule` as running and `agguild/guild` as failed with "secret `SLACK_APP_TOKEN` is not set".
 That failure is expected until step 4.
@@ -92,7 +94,9 @@ still there.
 
 ## 4. Register your Slack app and give the tokens to the service
 
-In the guild's workspace:
+First accept the invitation to the guild's workspace and sign in to it in the browser. The app is created in
+the workspace you pick below; the manifest does not create a workspace. If you have not joined the guild's
+workspace yet, only your own workspaces are offered, and an app created there never sees the guild.
 
 1. Go to https://api.slack.com/apps → **Create New App** → **From a manifest** → choose the guild's workspace.
    Paste [slack/manifest.template.yaml](../slack/manifest.template.yaml) with `<SITE>` replaced by your site
@@ -110,7 +114,8 @@ $W services secret set agguild/guild SLACK_APP_TOKEN -     # paste the xapp-… 
 $W services secret set agguild/guild SLACK_BOT_TOKEN -     # paste the xoxb-… token, then Ctrl-D
 ```
 
-**Check:** within about two minutes, `$W services --project agguild` shows `agguild/guild` running.
+**Check:** the app's page at https://api.slack.com/apps shows the guild's workspace name, not yours. Within
+about two minutes, `$W services --project agguild` shows `agguild/guild` running.
 `http://<public_host>:8796/health` answers `"socket":"connected"`.
 
 ## 5. Settings
@@ -118,7 +123,8 @@ $W services secret set agguild/guild SLACK_BOT_TOKEN -     # paste the xoxb-… 
 Open `http://<public_host>:8796/settings` and set:
 
 - **Site name:** the name you chose.
-- **Guild channel:** the channel you invited the bot to.
+- **Guild channel:** the channel you invited the bot to. If the guild channel is not in the list, the app is
+  in another workspace: create it again in the guild's workspace (step 4) and replace both tokens.
 - **Workflows:** tick `agguild/review-passage`.
 
 Save.
