@@ -34,7 +34,6 @@ export class Engine {
   get site() { return this.config.get().site }
   get channel() { return this.config.get().channel }
   get intake() { return this.config.get().intake ?? null }
-  get scope() { return this.config.get().workflows ?? [] }
   rid(channel, ts) { return `${this.me.team}:${channel}:${ts}` }
 
   // The owner binding (owner.mjs writes it; read again when the file changes).
@@ -347,7 +346,7 @@ export class Engine {
 
   scopeText() {
     const intake = this.intake ?? '(no intake set)'
-    return `intake by ${intake}${this.scope.length ? `; may use ${this.scope.join(', ')}` : ''}${this.config.get().createProjects ? '; may propose a new project' : ''}`
+    return `intake by ${intake}; may ask this site's workflows${this.config.get().createProjects ? '; may propose a new project' : ''}`
   }
 
   async pass(id, { by, reason }) {
@@ -454,7 +453,7 @@ export class Engine {
     const r = this.ledger.request(id)
     const s = this.ledger.self(id)
     const cfg = this.config.get()
-    const text = submissionText(r, s, { mySite: this.site, scope: this.scope, createProjects: !!cfg.createProjects })
+    const text = submissionText(r, s, { mySite: this.site, createProjects: !!cfg.createProjects })
     try {
       const { submission: x } = await this.core.submit({ workflow: s.intake, key: s.submission_key, text, about: `guild request ${r.permalink ?? r.id}` })
       this.setSelf(id, { receipt: x.receipt, run_ref: `${x.workspace}/${x.workflow}/${x.run}`, run_uid: x.uid, submit_error: null, state: 'running' })

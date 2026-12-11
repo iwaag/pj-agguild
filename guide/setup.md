@@ -78,7 +78,7 @@ That failure is expected until step 4.
 ## 3. Let guild requests reach the intake
 
 Guild requests enter WFE as machine submissions from the requester `agguild` to ponderer's `guild-intake`, which
-then asks your enabled workflows by ordinary delegation. Only workflows you list for `agguild` can receive
+then asks your site's workflows by ordinary delegation. Only workflows you list for `agguild` can receive
 submissions. Add it to `submitters.json` and keep any entries already there:
 
 ```sh
@@ -129,8 +129,6 @@ Open `http://<public_host>:8796/settings` and set:
 - **Guild channel:** the channel you invited the bot to. If the guild channel is not in the list, the app is
   in another workspace: create it again in the guild's workspace (step 4) and replace both tokens.
 - **Intake agent:** `ponderer/guild-intake`.
-- **Workflows the intake may ask:** tick `agguild/review-passage` (and any other workflow you are willing to run
-  for the guild). This is the scope your owner sees before accepting.
 - **New projects:** tick it if the intake may propose a new project when nothing installed fits. A proposal is
   created only after you approve it on the request's page.
 
@@ -198,7 +196,7 @@ A site that joined with the P1 guide (agguild `d17a091` or `afaf87d`) updates in
 requests and pending posts are kept: the service upgrades them on start.
 
 1. **Projects.** Bring agguild, ponderer and summoner to the revisions above (summoner's `create` lets the intake
-   make a new project you approve; without it the intake still answers and asks your enabled workflows). Each moves your site's copy forward
+   make a new project you approve; without it the intake still answers and asks your site's workflows). Each moves your site's copy forward
    (fast-forward only; your history is kept):
 
    ```sh
@@ -221,8 +219,7 @@ requests and pending posts are kept: the service upgrades them on start.
    Then **OAuth & Permissions** → **Reinstall to Workspace** and allow. If the *Bot User OAuth Token* shown
    afterwards differs from before, set it again: `$W services secret set agguild/guild SLACK_BOT_TOKEN -`.
    **Check:** **OAuth & Permissions** lists `files:read` and `files:write` among the bot scopes.
-4. **Settings.** Step 5: choose the intake agent, the workflows it may ask, and whether it may propose new
-   projects.
+4. **Settings.** Step 5: choose the intake agent and whether it may propose new projects.
 5. **Owner in Slack** (optional): step 5b.
 6. **Tell the guild** which revisions you now run (the services page shows agguild's commit; ponderer's is
    `git -C <ponderer checkout> rev-parse --short HEAD`).

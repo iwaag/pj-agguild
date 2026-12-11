@@ -13,7 +13,7 @@ through the local WFE. Plain Node ≥ 24, no packages: `node service/main.mjs`.
 | `engine.mjs` | what the service does with messages, decisions, commands, runs and files |
 | `core.mjs` | WFE (`api/projects`, `api/submissions`, runs and their files, delegations, `api/person/requests`, question answers) and signaller notices |
 | `web.mjs` | pages and the HTTP API |
-| `config.mjs` | `AGDEV_SERVICE_DATA/config.json`: site name, channel, intake, permitted workflows, new projects, page address |
+| `config.mjs` | `AGDEV_SERVICE_DATA/config.json`: site name, channel, intake, new projects, page address |
 | `owner.mjs` | host-local command: set, replace or remove the owner's Slack binding (`owner.json`) |
 | `zip.mjs` | one ZIP for a deliverable whose files need their folders |
 
@@ -63,7 +63,7 @@ through the local WFE. Plain Node ≥ 24, no packages: `node service/main.mjs`.
 - **Submission.** To the configured intake workflow (`ponderer/guild-intake`), key
   `slack:<team>:<channel>:<root ts>` (`:a2`, … for a later acceptance after changes): submitting again binds to
   the same run (receipt `submission:agguild:<key>`). The text is the approved revision, frozen, with the owner's
-  comment and the permitted scope ([guild.mjs](guild.mjs) `submissionText`).
+  comment and whether a new project may be proposed ([guild.mjs](guild.mjs) `submissionText`).
 - **Following.** Every 30 s: the run's status, the intake's `route.json` (route and why), its delegations
   (children), questions for the person from the intake run or its children (`api/person/requests`), and at the
   end `result.json` (summary, files, bundles, links) or a report file.
@@ -78,9 +78,9 @@ through the local WFE. Plain Node ≥ 24, no packages: `node service/main.mjs`.
 | Route | |
 | --- | --- |
 | `GET /` | the list: incoming, this site's requests, undelivered posts, connection state, posting form with the three kinds |
-| `GET /request/<id>` | one request: the post and revisions, the decision (revision, intake, permitted scope, submitted text), this site's part (approval, route, run, children, report), questions and proposals, one row per participating site with its reports, files and links, the thread, approvals, Slack commands, the timeline |
+| `GET /request/<id>` | one request: the post and revisions, the decision (revision, intake, whether a new project may be proposed, submitted text), this site's part (approval, route, run, children, report), questions and proposals, one row per participating site with its reports, files and links, the thread, approvals, Slack commands, the timeline |
 | `GET /request/<id>/file/<file id>` | a file another site attached, kept here |
-| `GET /settings`, `POST /settings` | site name, channel, intake, permitted workflows, new projects; the owner binding (read-only) |
+| `GET /settings`, `POST /settings` | site name, channel, intake, new projects; the owner binding (read-only) |
 | `GET /api/requests`, `GET /api/requests/<id>` | the same as JSON |
 | `POST /api/requests {text, mode: addressed\|select\|all, to?}` | post a request |
 | `POST /api/requests/<id>/accept {revision, comment?}` / `pass {reason?}` | the owner's decision on an incoming request |
