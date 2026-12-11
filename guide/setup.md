@@ -49,7 +49,7 @@ W="sudo -u agdev-exec /srv/agdev/data/area/bin/wfe"
 
 ## 2. Summon the projects from iwaag's catalog
 
-Write your wish in a file, e.g. `wish.md`:
+Write your wish in a file the core account can read, e.g. `/tmp/wish.md`. It cannot read your home folder.
 
 ```
 Take part in an agguild pilot: this site (site name: site-b) joins a guild Slack channel where independent
@@ -60,10 +60,16 @@ review-passage workflow, and recovery and coordination (warden), which this site
 ```
 
 ```sh
-$W request propose --workspace summoner --author <you> --request wish.md
-$W run show <run>            # read the proposal: each project with its reason; answer as it says
-$W summon status             # after you agree: the projects and roles
+$W request propose --workspace summoner --author <you> --request /tmp/wish.md   # prints the run: propose/run-…
+$W run show <run> --workspace summoner     # after a few minutes: "Status: Waiting · Your answer", question q1
+$W run answer <run> q1 --answer agree --by <you> --workspace summoner
+$W run show <run> --workspace summoner     # a few minutes more: "completed"
+$W summon status                           # the projects and roles
 ```
+
+`<you>` is the installation's person: `[owner] person` in `instance.toml`, or `[owner] name` if you set none.
+The question lists each project with its reason. `run show` shortens it; the whole proposal is `proposal.md`
+in the run's folder, which `run show` names. Answer `agree`, `change …` (what to change) or `decline`.
 
 The summoner may offer to keep your wish as a braindump in your own catalog. Agree if you like. Approving the
 plan does not approve any future guild job: every request is still decided by you, one at a time.
@@ -118,7 +124,7 @@ $W services secret set agguild/guild SLACK_BOT_TOKEN -     # paste the xoxb-… 
 ```
 
 **Check:** the app's page at https://api.slack.com/apps shows the guild's workspace name, not yours. Within
-about two minutes, `$W services --project agguild` shows `agguild/guild` running.
+about five minutes, `$W services --project agguild` shows `agguild/guild` running.
 `http://<public_host>:8796/health` answers `"socket":"connected"`.
 
 ## 5. Settings
@@ -141,10 +147,12 @@ is in Slack: your profile → ⋮ → *Copy member ID*. The workspace ID is on t
 `/health` (`team`).
 
 ```sh
-cd /srv/agdev/data/area/.local/services/host/agguild/source   # the service's checkout (wfe services --json: paths.checkout)
-sudo -u agdev-exec node service/owner.mjs set --team T… --user U…    # --person <name> if it cannot find yours
-sudo -u agdev-exec node service/owner.mjs show
-sudo -u agdev-exec node service/owner.mjs remove                     # to stop answering in Slack
+# As the core account, with node (the folder `[tools] node` in instance.toml names) and wfe on its PATH:
+G="sudo -u agdev-exec env PATH=/opt/agdev-tools/node-v24.22.2/bin:/srv/agdev/data/area/bin:/usr/bin:/bin"
+O=/srv/agdev/data/area/.local/services/host/agguild/source/service/owner.mjs   # in the service's checkout
+$G node $O set --team T… --user U… --person <you>    # <you>: the installation's person, as in step 2
+$G node $O show
+$G node $O remove                                    # to stop answering in Slack
 ```
 
 **Check:** the settings page shows "Slack member U… … acts for <you>". From now on, a request for your site gets
