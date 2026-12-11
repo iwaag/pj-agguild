@@ -346,7 +346,7 @@ export class Engine {
 
   scopeText() {
     const intake = this.intake ?? '(no intake set)'
-    return `intake by ${intake}; may ask this site's workflows${this.config.get().createProjects ? '; may propose a new project' : ''}`
+    return `intake by ${intake}; may ask this site's workflows or propose a new project`
   }
 
   async pass(id, { by, reason }) {
@@ -453,7 +453,7 @@ export class Engine {
     const r = this.ledger.request(id)
     const s = this.ledger.self(id)
     const cfg = this.config.get()
-    const text = submissionText(r, s, { mySite: this.site, createProjects: !!cfg.createProjects })
+    const text = submissionText(r, s, { mySite: this.site })
     try {
       const { submission: x } = await this.core.submit({ workflow: s.intake, key: s.submission_key, text, about: `guild request ${r.permalink ?? r.id}` })
       this.setSelf(id, { receipt: x.receipt, run_ref: `${x.workspace}/${x.workflow}/${x.run}`, run_uid: x.uid, submit_error: null, state: 'running' })

@@ -107,7 +107,7 @@ command words are English in every language; everything after them is kept exact
 1. A new top-level post becomes a **candidate** on each site's local list. Addressed to another site, it is
    only listed.
 2. The owner sees the request, its revision, the intake agent (which may ask any of the site's workflows that
-   take requests) and whether it may propose a new project, on the site's page and in a notice. Nothing runs and
+   take requests, or propose a new project), on the site's page and in a notice. Nothing runs and
    no agent reads the request before the owner accepts.
 3. **Accept** records the owner's decision on that revision. An edited request needs a new decision; later
    replies never extend what was approved. Then, by kind: addressed and open-to-all post `Accepted by …` and

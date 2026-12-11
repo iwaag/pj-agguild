@@ -101,7 +101,7 @@ export const fmt = {
 }
 
 // The text WFE receives for an approved request: frozen at approval, never extended by later replies.
-export function submissionText(r, p, { mySite, createProjects }) {
+export function submissionText(r, p, { mySite }) {
   return [
     `A guild request posted in Slack by ${r.author_name || r.author}${r.author_site ? ` (site ${r.author_site})` : ''}, approved for site ${mySite} by ${p.approved_by} (revision r${p.approved_revision}).`,
     r.permalink ? `Thread: ${r.permalink}` : '',
@@ -113,7 +113,7 @@ export function submissionText(r, p, { mySite, createProjects }) {
     '--- end of request ---',
     '',
     'Any workflow of this site that takes requests may be asked for the work (wfe delegate targets).',
-    createProjects ? 'A new project may be proposed when none fits; it is created only after the owner approves that proposal.' : 'No new project may be created for guild work on this site.',
+    'A new project may be proposed when none fits; it is created only after the owner approves that proposal.',
     'Do what the request asks within its words. Finish with a short, self-contained result: it is posted to the requester\'s Slack thread, where nobody can open this installation\'s links or files.',
   ].filter((l, i, a) => l !== '' || a[i - 1] !== '').join('\n')
 }

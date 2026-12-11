@@ -132,11 +132,11 @@ export function serve({ port, engine, ledger, config, core, log, status, dataDir
     const s = ledger.self(id)
     let decide = ''
     if (r.direction === 'in' && ['candidate', 'changes-requested'].includes(s?.state)) {
-      const preview = submissionText(r, { ...s, approved_text: r.body, approved_by: by, approved_revision: r.revision }, { mySite: c.site, createProjects: !!c.createProjects })
+      const preview = submissionText(r, { ...s, approved_text: r.body, approved_by: by, approved_revision: r.revision }, { mySite: c.site })
       decide = `<h2>Decide</h2><div class="card">
         <p>Request revision <b>r${r.revision}</b> · ${esc(MODES[r.mode] ?? r.mode)}</p>
-        <p>Intake agent: <b>${esc(c.intake ?? '(none set: Settings)')}</b><br><span class="mut">It decides after your acceptance whether to answer directly, ask one of this site's workflows${c.createProjects ? ' or propose a new project (which needs your second approval here)' : ''}.</span><br>
-        It may ask any workflow of this site that takes requests${c.createProjects ? ' · may propose a new project' : ''}.</p>
+        <p>Intake agent: <b>${esc(c.intake ?? '(none set: Settings)')}</b><br><span class="mut">It decides after your acceptance whether to answer directly, ask one of this site's workflows or propose a new project (which needs your second approval here).</span><br>
+        It may ask any workflow of this site that takes requests, or propose a new project.</p>
         <form method="post" action="/request/${enc(id)}/accept"><input type="hidden" name="revision" value="${r.revision}">
           <p class="mut">${r.mode === 'addressed' ? 'Addressed to this site: Accept says so in the thread and starts.' : r.mode === 'all' ? 'Open to all: Accept says so in the thread and starts at once, unless the requester closed recruitment first.' : 'Open, select one: Accept posts an offer; the run starts only after the requester selects this site.'} Nothing has been submitted yet; no agent has read the request.</p>
           <input name="comment" placeholder="Optional comment, posted with the acceptance and kept with the approval">
@@ -196,7 +196,6 @@ export function serve({ port, engine, ledger, config, core, log, status, dataDir
           <select name="channel">${chans.map(ch => `<option value="${esc(ch.id)}|${esc(ch.name)}"${ch.id === c.channel ? ' selected' : ''}>#${esc(ch.name)}</option>`).join('') || '<option value="">(invite the bot to the guild channel first)</option>'}</select></label>
         <label style="display:block;margin-top:.6rem">Intake agent <span class="mut">(the workflow an accepted request is submitted to; it also needs the <code>agguild</code> submitter in submitters.json)</span>
           <select name="intake">${all.map(w => `<option value="${esc(w.id)}"${w.id === c.intake ? ' selected' : ''}>${esc(w.id)} — ${esc(short(w.when || w.intent, 80))}</option>`).join('')}</select></label>
-        <label style="display:block;margin-top:.6rem"><input type="checkbox" name="createProjects" value="1" style="width:auto"${c.createProjects ? ' checked' : ''}> The intake may propose a new project when none fits <span class="mut">(created only after your second approval on the request's page)</span></label>
         <div class="row" style="margin-top:.6rem"><button class="primary">Save</button></div></form>
       <h2>Owner in Slack</h2><div class="card">${ob ? `Slack member <b>${esc(ob.user)}</b> in workspace <b>${esc(ob.team)}</b> acts for <b>${esc(ob.person)}</b> (since ${when(ob.since)}). Commands they post to <code>@${esc(engine.me.name ?? 'this bot')}</code> in a request's thread count; earlier messages never do.` : 'No owner is registered: requests are decided on this page only.'}
         <div class="mut" style="margin-top:.4rem">Set, replace or remove it on this host only: <code>node service/owner.mjs set --team ${esc(engine.me.team ?? 'T…')} --user U… [--person …]</code> · <code>node service/owner.mjs remove</code> (run in the service's checkout; guide/setup.md).</div></div>`)
@@ -240,8 +239,8 @@ export function serve({ port, engine, ledger, config, core, log, status, dataDir
       const back = (to, body) => wantsJson ? json(res, 200, body ?? { ok: true }) : (res.writeHead(303, { location: to }), res.end())
       if (p === '/settings') {
         const [channel, channelName] = (f.channel ?? '').split('|')
-        config.save({ site: (f.site ?? '').trim().toLowerCase() || null, ...(channel ? { channel, channelName } : {}), intake: f.intake || null, createProjects: f.createProjects === '1' || f.createProjects === true })
-        log(`settings saved by ${by}: site ${config.get().site}, channel ${config.get().channel}, intake ${config.get().intake}, new projects ${config.get().createProjects}`)
+        config.save({ site: (f.site ?? '').trim().toLowerCase() || null, ...(channel ? { channel, channelName } : {}), intake: f.intake || null })
+        log(`settings saved by ${by}: site ${config.get().site}, channel ${config.get().channel}, intake ${config.get().intake}`)
         engine.reconcile().catch(e => log(`reconcile: ${e.message}`))
         return back('/settings')
       }

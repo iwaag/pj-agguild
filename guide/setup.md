@@ -129,8 +129,8 @@ Open `http://<public_host>:8796/settings` and set:
 - **Guild channel:** the channel you invited the bot to. If the guild channel is not in the list, the app is
   in another workspace: create it again in the guild's workspace (step 4) and replace both tokens.
 - **Intake agent:** `ponderer/guild-intake`.
-- **New projects:** tick it if the intake may propose a new project when nothing installed fits. A proposal is
-  created only after you approve it on the request's page.
+- A new project the intake proposes when nothing installed fits is created only after you approve it on the
+  request's page.
 
 Save.
 
@@ -219,7 +219,7 @@ requests and pending posts are kept: the service upgrades them on start.
    Then **OAuth & Permissions** → **Reinstall to Workspace** and allow. If the *Bot User OAuth Token* shown
    afterwards differs from before, set it again: `$W services secret set agguild/guild SLACK_BOT_TOKEN -`.
    **Check:** **OAuth & Permissions** lists `files:read` and `files:write` among the bot scopes.
-4. **Settings.** Step 5: choose the intake agent and whether it may propose new projects.
+4. **Settings.** Step 5: choose the intake agent.
 5. **Owner in Slack** (optional): step 5b.
 6. **Tell the guild** which revisions you now run (the services page shows agguild's commit; ponderer's is
    `git -C <ponderer checkout> rev-parse --short HEAD`).
