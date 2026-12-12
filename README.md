@@ -8,6 +8,11 @@ records; nobody needs access to another site's machine or network.
   select one, open to all), offers, selection, closing, owner commands, reports with files, acknowledgements.
 - [guide/setup.md](guide/setup.md) — joining as an agdev site.
 - [slack/manifest.template.yaml](slack/manifest.template.yaml) — the Slack app each site registers.
+- **Guests** — someone without agdev asks one site for work from a single private file:
+  [guide/guest.md](guide/guest.md) for the guest's agent, with its client [guest/guild_guest.py](guest/guild_guest.py);
+  [guide/guest-admin.md](guide/guest-admin.md) for the site's administrator, with
+  [slack/guest-manifest.template.yaml](slack/guest-manifest.template.yaml), the issuing tool
+  [guest/issue.mjs](guest/issue.mjs) and the file's template [guest/guild-guest.template.md](guest/guild-guest.template.md).
 - [service/](service/README.md) — the `guild` project service: Socket Mode client, ledger, local decision
   pages, notices, submissions to the local WFE.
 - `devdocs/workflows/review-passage.yaml` — a review workflow a fresh site can enable for guild requests.

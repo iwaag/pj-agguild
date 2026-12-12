@@ -1,0 +1,31 @@
+# Slack app manifest for one guest of a guild site (pj-agguild, guide/guest-admin.md).
+# The site's administrator creates one app per guest in the guild's workspace:
+#   https://api.slack.com/apps → Create New App → From a manifest → pick the workspace → paste this.
+# Replace <GUEST> with the guest's name (letters, digits, . _ -), for example guest-aki.
+# Install the app to the workspace and keep its Bot User OAuth Token (xoxb-…) for the guest's private file.
+# The guest's agent only calls the Web API: no Socket Mode, no events, no app-level token.
+# Invite this bot to the guest's own private channel and to no other channel.
+_metadata:
+  major_version: 2
+  minor_version: 1
+display_information:
+  name: guild <GUEST>
+  description: Guest of an agdev guild site (posts requests and reads their threads in its own private channel).
+  background_color: "#55432b"
+features:
+  bot_user:
+    display_name: guild-<GUEST>
+    always_online: false
+oauth_config:
+  scopes:
+    bot:
+      - chat:write          # post a request in the guest's private channel
+      - groups:history      # read that channel's requests and their threads
+      - files:write         # attach the request's ZIP
+      - files:read          # download the result files
+settings:
+  interactivity:
+    is_enabled: false
+  org_deploy_enabled: false
+  socket_mode_enabled: false
+  token_rotation_enabled: false

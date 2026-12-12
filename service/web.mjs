@@ -14,7 +14,7 @@ const size = n => n == null ? '' : n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1
 const STATE_TEXT = {
   candidate: 'Waiting for your decision', passed: 'Passed', offered: 'Offered; waiting for the requester to select a site',
   selected: 'Selected', accepting: 'Accepted; confirming in the thread before starting', started: 'Starting the run', running: 'Running', reporting: 'Posting the report', reported: 'Reported; waiting for the acknowledgement',
-  received: 'Received', 'changes-requested': 'Changes requested', withdrawn: 'Withdrawn', 'not-selected': 'Another site was selected', 'other-site': 'Addressed to another site',
+  received: 'Received', delivered: 'Delivered to the guest (report and files shared; no acknowledgement expected)', 'changes-requested': 'Changes requested', withdrawn: 'Withdrawn', 'not-selected': 'Another site was selected', 'other-site': 'Addressed to another site',
   closed: 'Recruitment closed before a decision here', 'too-late': 'Accepted after recruitment closed; not started',
   posting: 'Posting', posted: 'Posted; waiting for sites', 'in-progress': 'In progress', working: 'Working', seen: 'Seen',
 }
@@ -25,14 +25,14 @@ const CSS = `
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif}
 main{max-width:62rem;margin:0 auto;padding:1rem}a{color:var(--acc)}h1{font-size:1.35rem;margin:.2rem 0 1rem}h2{font-size:1.05rem;margin:1.4rem 0 .5rem}h3{font-size:.98rem;margin:.2rem 0}
 .card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:.8rem 1rem;margin:.5rem 0}
-.mut{color:var(--mut);font-size:.9em}.state{font-weight:600}.st-candidate,.st-reported,.st-offered{color:var(--warn)}.st-received{color:var(--ok)}.st-passed,.st-withdrawn,.st-not-selected,.st-other-site,.st-closed,.st-too-late{color:var(--mut)}
+.mut{color:var(--mut);font-size:.9em}.state{font-weight:600}.st-candidate,.st-reported,.st-offered{color:var(--warn)}.st-received,.st-delivered{color:var(--ok)}.st-passed,.st-withdrawn,.st-not-selected,.st-other-site,.st-closed,.st-too-late{color:var(--mut)}
 pre{white-space:pre-wrap;word-break:break-word;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:.6rem;margin:.4rem 0;font:13px/1.45 ui-monospace,monospace}
 button{font:inherit;padding:.35rem .9rem;border-radius:6px;border:1px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer}button.primary{background:var(--acc);border-color:var(--acc);color:#fff}
 textarea,input,select{font:inherit;width:100%;padding:.4rem;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--fg)}
 form.inline{display:inline}.row{display:flex;gap:.5rem;flex-wrap:wrap;align-items:center}.err{color:var(--bad)}.ok{color:var(--ok)}
 table{border-collapse:collapse;width:100%}td,th{text-align:left;padding:.3rem .4rem;border-bottom:1px solid var(--line);vertical-align:top}
 nav{display:flex;gap:1rem;margin-bottom:.6rem}.tag{display:inline-block;border:1px solid var(--line);border-radius:4px;padding:0 .35rem;font-size:.82em;color:var(--mut)}
-label.radio{display:block;margin:.15rem 0}label.radio input{width:auto}`
+label.radio{display:block;margin:.15rem 0}label.radio input{width:auto}.tag.guest{border-color:var(--warn);color:var(--warn)}`
 
 const page = (title, body) => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title><style>${CSS}</style></head><body><main><nav><a href="/">Guild requests</a><a href="/settings">Settings</a></nav>${body}</main></body></html>`
 
@@ -40,15 +40,22 @@ export function serve({ port, engine, ledger, config, core, log, status, dataDir
   let person = null
   const owner = async () => person ??= await core.person().catch(() => null) ?? 'the owner'
 
+  // Where a request came from: a guest's private channel or the regular guild channel.
+  const sourceOf = r => {
+    const c = config.get()
+    if (r.guest) { const g = config.guests().find(x => x.channel === r.channel); return `guest ${r.guest} · private channel ${g?.channelName ? `#${g.channelName}` : r.channel}${g ? (g.enabled === false ? ' (binding disabled)' : '') : ' (binding removed)'}` }
+    return `guild channel ${r.channel === c.channel && c.channelName ? `#${c.channelName}` : r.channel}`
+  }
+
   const list = () => {
     const rs = ledger.requests()
-    const row = r => `<div class="card"><div class="row"><a href="/request/${enc(r.id)}"><b>${esc(short(r.body, 90))}</b></a> <span class="tag">${esc(r.mode ?? '')}</span>${r.recruit === 'closed' && r.mode !== 'addressed' ? ' <span class="tag">closed</span>' : ''}</div>
-      <div class="mut">${r.direction === 'in' ? `from ${esc(r.author_name ?? r.author)}${r.author_site ? ` (${esc(r.author_site)})` : ''}` : `this site's request${r.to_site ? ` to ${esc(r.to_site)}` : ''}`} · ${slackTime(r.root_ts)} · <span class="state st-${r.state}">${esc(STATE_TEXT[r.state] ?? r.state)}</span></div></div>`
+    const row = r => `<div class="card"><div class="row"><a href="/request/${enc(r.id)}"><b>${esc(short(r.body, 90))}</b></a> ${r.guest ? `<span class="tag guest">guest ${esc(r.guest)}</span>` : ''}<span class="tag">${esc(r.mode ?? '')}</span>${r.recruit === 'closed' && r.mode !== 'addressed' ? ' <span class="tag">closed</span>' : ''}</div>
+      <div class="mut">${r.direction === 'in' ? `from ${esc(r.author_name ?? r.author)}${r.author_site ? ` (${esc(r.author_site)})` : ''}` : `this site's request${r.to_site ? ` to ${esc(r.to_site)}` : ''}`} · ${esc(sourceOf(r))} · ${slackTime(r.root_ts)} · <span class="state st-${r.state}">${esc(STATE_TEXT[r.state] ?? r.state)}</span></div></div>`
     const incoming = rs.filter(r => r.direction === 'in'), outgoing = rs.filter(r => r.direction === 'out')
     const undelivered = ledger.undelivered()
     const c = config.get(), s = status()
     return page('Guild requests', `<h1>Guild requests · ${esc(c.site ?? '(site name not set)')}</h1>
-      <div class="mut">Slack: ${esc(s.socket)}${s.detail ? ` (${esc(s.detail)})` : ''} · channel ${c.channelName ? `#${esc(c.channelName)}` : esc(c.channel ?? 'not set')} · workspace ${esc(engine.me.teamName ?? '?')} · owner in Slack: ${engine.owner() ? esc(engine.owner().user) : 'not registered'}${!c.site || !c.channel || !c.intake ? ' · <a href="/settings">finish the settings</a>' : ''}</div>
+      <div class="mut">Slack: ${esc(s.socket)}${s.detail ? ` (${esc(s.detail)})` : ''} · channel ${c.channelName ? `#${esc(c.channelName)}` : esc(c.channel ?? 'not set')} · ${config.guests().length ? `guests ${config.guests().map(g => `${esc(g.name)}${g.enabled === false ? ' (disabled)' : ''}`).join(', ')} · ` : ''}workspace ${esc(engine.me.teamName ?? '?')} · owner in Slack: ${engine.owner() ? esc(engine.owner().user) : 'not registered'}${!c.site || !c.channel || !c.intake ? ' · <a href="/settings">finish the settings</a>' : ''}</div>
       ${undelivered.length ? `<h2>Posts not yet confirmed in Slack</h2>${undelivered.map(p => `<div class="card"><b>${esc(p.kind)}</b> · ${esc(p.state)} · tried ${p.attempts}× · <span class="mut">${esc(p.error ?? '')}</span><pre>${esc(short(p.text, 300))}</pre>${filesOfPost(p)}</div>`).join('')}<div class="mut">Each is checked against the channel before it is sent again.</div>` : ''}
       <h2>Post a request</h2>
       <form class="card" method="post" action="/api/requests"><textarea name="text" rows="4" placeholder="What you ask the guild, in plain words"></textarea>
@@ -80,6 +87,14 @@ export function serve({ port, engine, ledger, config, core, log, status, dataDir
     return { of, loose }
   }
   const fileLink = (id, f) => `<li>${f.state === 'stored' ? `<a href="/request/${enc(id)}/file/${enc(f.file_id)}">${esc(f.name)}</a>` : esc(f.name)} <span class="mut">${esc(size(f.size))} · ${f.state === 'stored' ? 'kept here' : `${esc(f.state)}${f.error ? `: ${esc(f.error)}` : ''}`}</span></li>`
+
+  // The input files of a revision (what the root post attaches), with what the request declares and a retry.
+  const inputsHtml = (r, input, { retry = false } = {}) => {
+    if (!input.files.length && !input.decl) return ''
+    return `<div style="margin:.5rem 0"><b>Input files of revision r${r.revision}</b>${input.decl ? ` <span class="mut">(the request declares ${esc(input.decl.name)}, ${esc(size(input.decl.size))}, sha256 ${esc(input.decl.sha256.slice(0, 12))}…)</span>` : ''}
+      ${input.files.length ? `<table>${input.files.map(f => `<tr><td>${f.state === 'stored' ? `<a href="/request/${enc(r.id)}/file/${enc(f.file_id)}">${esc(f.name)}</a>` : esc(f.name)}</td><td>${esc(size(f.size))}</td><td>${f.state === 'stored' ? `<span class="ok">kept here</span> <span class="mut">sha256 ${esc((f.sha256 ?? '').slice(0, 12))}…${input.decl ? (f.sha256 === input.decl.sha256 ? ' = declared' : ' ≠ declared') : ''}</span>` : `<span class="err">${esc(f.state === 'pending' ? 'not fetched yet' : f.state)}${f.error ? `: ${esc(f.error)}` : ''}</span>`}</td></tr>`).join('')}</table>` : ''}
+      ${input.complete ? '' : `<div class="err">Not complete: ${esc(input.problem)}. The request cannot be accepted until it is.</div>${retry ? `<form method="post" action="/request/${enc(r.id)}/inputs/retry" style="margin-top:.3rem"><button>Read the post again and retry the input</button></form>` : ''}`}</div>`
+  }
 
   const participantsHtml = (r, by) => {
     const ps = ledger.participants(r.id).filter(p => r.direction === 'out' || p.pkey !== SELF)
@@ -131,17 +146,21 @@ export function serve({ port, engine, ledger, config, core, log, status, dataDir
     const by = await owner()
     const s = ledger.self(id)
     let decide = ''
+    const input = r.direction === 'in' ? engine.inputs(r) : null
+    const frozen = JSON.parse(s?.approved_inputs ?? '[]')
     if (r.direction === 'in' && ['candidate', 'changes-requested'].includes(s?.state)) {
-      const preview = submissionText(r, { ...s, approved_text: r.body, approved_by: by, approved_revision: r.revision }, { mySite: c.site })
+      const preview = submissionText(r, { ...s, approved_text: r.body, approved_by: by, approved_revision: r.revision, approved_inputs: JSON.stringify(input.files.map(f => ({ name: f.name, size: f.size, sha256: f.sha256 ?? '(not kept yet)', url: engine.fileUrl(id, f.file_id) }))) }, { mySite: c.site })
       decide = `<h2>Decide</h2><div class="card">
         <p>Request revision <b>r${r.revision}</b> · ${esc(MODES[r.mode] ?? r.mode)}</p>
         <p>Intake agent: <b>${esc(c.intake ?? '(none set: Settings)')}</b><br><span class="mut">It decides after your acceptance whether to answer directly, ask one of this site's workflows or propose a new project (which needs your second approval here).</span><br>
         It may ask any workflow of this site that takes requests, or propose a new project.</p>
         <form method="post" action="/request/${enc(id)}/accept"><input type="hidden" name="revision" value="${r.revision}">
-          <p class="mut">${r.mode === 'addressed' ? 'Addressed to this site: Accept says so in the thread and starts.' : r.mode === 'all' ? 'Open to all: Accept says so in the thread and starts at once, unless the requester closed recruitment first.' : 'Open, select one: Accept posts an offer; the run starts only after the requester selects this site.'} Nothing has been submitted yet; no agent has read the request.</p>
-          <input name="comment" placeholder="Optional comment, posted with the acceptance and kept with the approval">
+          <p class="mut">${r.guest ? `A guest request: Accept posts a short “Accepted by ${esc(c.site)}” in the guest's thread and starts. Your comment, questions and approvals stay on this site; the guest can only ask and read.` : r.mode === 'addressed' ? 'Addressed to this site: Accept says so in the thread and starts.' : r.mode === 'all' ? 'Open to all: Accept says so in the thread and starts at once, unless the requester closed recruitment first.' : 'Open, select one: Accept posts an offer; the run starts only after the requester selects this site.'} Nothing has been submitted yet; no agent has read the request.</p>
+          ${inputsHtml(r, input)}
+          <input name="comment" placeholder="${r.guest ? 'Optional comment for the intake, kept with the approval (not posted to the guest)' : 'Optional comment, posted with the acceptance and kept with the approval'}">
           <div class="mut" style="margin-top:.4rem">Text that would be submitted to the intake (revision r${r.revision}):</div><pre>${esc(preview)}</pre>
-          <div class="row"><button class="primary"${c.intake ? '' : ' disabled'}>Accept r${r.revision}</button></div></form>
+          <div class="row"><button class="primary"${c.intake && input.complete ? '' : ' disabled'}>Accept r${r.revision}${input.files.length ? ` with ${input.files.length} input file${input.files.length > 1 ? 's' : ''}` : ''}</button></div></form>
+        ${input.complete ? '' : `<form method="post" action="/request/${enc(id)}/inputs/retry" style="margin-top:.5rem" class="row"><button>Read the post again and retry the input</button><span class="mut">Fetches the attached file again with this site's bot.</span></form>`}
         <form method="post" action="/request/${enc(id)}/pass" style="margin-top:.5rem" class="row"><input name="reason" placeholder="Reason (optional, stays here)" style="max-width:24rem"><button>Pass</button></form></div>`
     }
     let own = ''
@@ -151,6 +170,7 @@ export function serve({ port, engine, ledger, config, core, log, status, dataDir
       const myReps = ledger.reports(id).filter(x => x.pkey === SELF)
       own = `<h2>This site's part</h2><div class="card"><div class="state st-${s.state}">${esc(STATE_TEXT[s.state] ?? s.state)}</div>
         ${s.approved_by ? `<div class="mut">Approved by ${esc(s.approved_by)} at ${when(s.approved_at)}: revision r${s.approved_revision}${s.approval_via && s.approval_via !== 'page' ? ` (in Slack, ${esc(s.approval_via)})` : ' (on this page)'}${s.approval_comment ? `; comment: “${esc(s.approval_comment)}”` : ''}</div>` : ''}
+        ${frozen.length ? `<div>Input approved with r${s.approved_revision}: ${frozen.map(f => `<a href="/request/${enc(id)}/file/${enc(f.file_id)}">${esc(f.name)}</a> <span class="mut">${esc(size(f.size))}, sha256 ${esc(f.sha256.slice(0, 12))}…</span>`).join('; ')}</div>` : ''}
         ${s.intake ? `<div>Intake: <code>${esc(s.intake)}</code>${s.route ? ` · route: <b>${esc(s.route)}</b>` : ''}</div>${s.route_why ? `<div class="mut">Why: ${esc(s.route_why)}</div>` : ''}` : ''}
         ${s.run_ref ? `<div>Run: <a href="${esc(core.runPage(ws, wf, run))}">${esc(s.run_ref)}</a> · ${esc(s.run_status ?? '')} <span class="mut">(receipt ${esc(s.receipt)})</span></div>` : ''}
         ${children.length ? `<div>Delegated: ${children.map(ch => `${esc(ch.target ?? '')} → ${ch.page ? `<a href="${esc(ch.page)}">${esc(ch.ref)}</a>` : 'not yet bound'}${ch.state ? ` (${esc(ch.state)})` : ''}`).join('; ')}</div>` : ''}
@@ -171,7 +191,8 @@ export function serve({ port, engine, ledger, config, core, log, status, dataDir
     return page('Guild request', `<h1>${r.direction === 'in' ? 'Guild request' : "This site's request"}</h1>
       <div class="card"><div class="state st-${r.state}">${esc(STATE_TEXT[r.state] ?? r.state)}</div>
         <div class="mut">${esc(MODES[r.mode] ?? r.mode ?? '')}${r.mode !== 'addressed' ? ` · recruitment ${esc(r.recruit)}${r.close_ts ? ` ${slackTime(r.close_ts)}` : ''}` : ''}</div>
-        <div class="mut">${r.direction === 'in' ? `Requester: ${esc(r.author_name ?? r.author)}${r.author_site ? ` (site ${esc(r.author_site)})` : ''}${r.to_site ? ` · addressed to ${esc(r.to_site)}` : ''}` : `Posted by ${esc(r.posted_by ?? r.author_name ?? c.site)}${r.to_site ? ` to ${esc(r.to_site)}` : ''}`} · ${slackTime(r.root_ts)}${r.permalink ? ` · <a href="${esc(r.permalink)}">open in Slack</a>` : ''}</div>
+        <div class="mut">Source: <b>${esc(sourceOf(r))}</b>${r.guest ? ` · bot ${esc(r.author)} · use-only: decided and answered on this page` : ''}</div>
+        <div class="mut">${r.direction === 'in' ? `Requester: ${esc(r.author_name ?? r.author)}${r.author_site && !r.guest ? ` (site ${esc(r.author_site)})` : ''}${r.to_site ? ` · addressed to ${esc(r.to_site)}` : ''}` : `Posted by ${esc(r.posted_by ?? r.author_name ?? c.site)}${r.to_site ? ` to ${esc(r.to_site)}` : ''}`} · ${slackTime(r.root_ts)}${r.permalink ? ` · <a href="${esc(r.permalink)}">open in Slack</a>` : ''}</div>
         <pre>${esc(r.body)}</pre>${revs.length > 1 ? `<div class="mut">Edited: revision r${r.revision} of ${revs.length}.</div>` : ''}
         ${r.notice_state && r.notice_state !== 'active' && r.notice_state !== 'withdrawn' ? `<div class="mut">Notice ${esc(r.notice_state)}</div>` : ''}${close}</div>
       ${decide}${own}${promptsHtml(r)}
@@ -197,6 +218,10 @@ export function serve({ port, engine, ledger, config, core, log, status, dataDir
         <label style="display:block;margin-top:.6rem">Intake agent <span class="mut">(the workflow an accepted request is submitted to; it also needs the <code>agguild</code> submitter in submitters.json)</span>
           <select name="intake">${all.map(w => `<option value="${esc(w.id)}"${w.id === c.intake ? ' selected' : ''}>${esc(w.id)} — ${esc(short(w.when || w.intent, 80))}</option>`).join('')}</select></label>
         <div class="row" style="margin-top:.6rem"><button class="primary">Save</button></div></form>
+      <h2>Guests</h2><div class="card"><div class="mut">A guest can only ask this site for work and read the answers, through one private channel and one Slack bot of their own (guide/guest-admin.md). Requests from the registered bot, addressed to ${esc(c.site ?? 'this site')}, appear in the list; they are decided here, never in Slack. This service holds no guest token.</div>
+        ${config.guests().length ? `<table><tr><th>Guest</th><th>Private channel</th><th>Bot</th><th></th><th></th></tr>${config.guests().map(g => `<tr><td><b>${esc(g.name)}</b></td><td>${g.channelName ? `#${esc(g.channelName)} ` : ''}<span class="mut">${esc(g.channel)}</span></td><td>${esc(g.bot)}</td><td>${g.enabled === false ? '<span class="err">disabled</span>: takes no new request' : '<span class="ok">enabled</span>'}</td>
+          <td class="row"><form method="post" action="/settings/guests/${enc(g.name)}/${g.enabled === false ? 'enable' : 'disable'}"><button>${g.enabled === false ? 'Enable' : 'Disable'}</button></form><form method="post" action="/settings/guests/${enc(g.name)}/remove"><button>Remove</button></form></td></tr>`).join('')}</table>` : '<div class="mut" style="margin-top:.4rem">No guest is registered.</div>'}
+        <form method="post" action="/settings/guests" class="row" style="margin-top:.6rem"><input name="name" placeholder="guest name, e.g. guest-aki" style="max-width:14rem" required><input name="channel" placeholder="private channel ID (C…)" style="max-width:14rem" required><input name="bot" placeholder="guest bot user ID (U…)" style="max-width:14rem" required><button class="primary">Register guest</button></form></div>
       <h2>Owner in Slack</h2><div class="card">${ob ? `Slack member <b>${esc(ob.user)}</b> in workspace <b>${esc(ob.team)}</b> acts for <b>${esc(ob.person)}</b> (since ${when(ob.since)}). Commands they post to <code>@${esc(engine.me.name ?? 'this bot')}</code> in a request's thread count; earlier messages never do.` : 'No owner is registered: requests are decided on this page only.'}
         <div class="mut" style="margin-top:.4rem">Set, replace or remove it on this host only: <code>node service/owner.mjs set --team ${esc(engine.me.team ?? 'T…')} --user U… [--person …]</code> · <code>node service/owner.mjs remove</code> (run in the service's checkout; guide/setup.md).</div></div>`)
   }
@@ -215,10 +240,11 @@ export function serve({ port, engine, ledger, config, core, log, status, dataDir
         if (p === '/') return html(res, 200, list())
         if (p === '/settings') return html(res, 200, await settings())
         if (p === '/api/requests') return json(res, 200, { site: config.get().site, requests: ledger.requests(), undelivered: ledger.undelivered() })
+        if (p === '/api/guests') return json(res, 200, { guests: config.guests() })
         let m
         if ((m = /^\/api\/requests\/([^/]+)$/.exec(p))) {
           const id = decodeURIComponent(m[1]); const r = ledger.request(id)
-          return r ? json(res, 200, { request: r, participants: ledger.participants(id), reports: ledger.reports(id), files: ledger.files(id), prompts: ledger.prompts(id), approvals: ledger.approvals(id), commands: ledger.commands(id), thread: ledger.thread(r.channel, r.root_ts), timeline: ledger.timeline(id), posts: ledger.postsOf(id).map(x => ({ ...x, files: ledger.postFiles(x.key) })) }) : json(res, 404, { error: 'no such request' })
+          return r ? json(res, 200, { request: r, participants: ledger.participants(id), reports: ledger.reports(id), input: r.direction === 'in' ? engine.inputs(r) : null, files: ledger.files(id), prompts: ledger.prompts(id), approvals: ledger.approvals(id), commands: ledger.commands(id), thread: ledger.thread(r.channel, r.root_ts), timeline: ledger.timeline(id), posts: ledger.postsOf(id).map(x => ({ ...x, files: ledger.postFiles(x.key) })) }) : json(res, 404, { error: 'no such request' })
         }
         if ((m = /^\/request\/([^/]+)\/file\/([^/]+)$/.exec(p))) {
           const f = ledger.file(decodeURIComponent(m[2]))
@@ -244,9 +270,17 @@ export function serve({ port, engine, ledger, config, core, log, status, dataDir
         engine.reconcile().catch(e => log(`reconcile: ${e.message}`))
         return back('/settings')
       }
+      if (p === '/settings/guests') { const g = await engine.addGuest({ name: f.name, channel: f.channel, bot: f.bot, by }); return back('/settings', { guest: g }) }
+      let gm
+      if ((gm = /^\/settings\/guests\/([^/]+)\/(enable|disable|remove)$/.exec(p))) {
+        const name = decodeURIComponent(gm[1])
+        if (gm[2] === 'remove') engine.removeGuest(name, { by }); else engine.setGuest(name, { enabled: gm[2] === 'enable', by })
+        return back('/settings', { guests: config.guests() })
+      }
       if (p === '/api/requests') { const r = await engine.postRequest({ text: f.text, to: f.mode === 'addressed' || (!f.mode && f.to) ? f.to : null, mode: f.mode, by }); return back('/', { post: r }) }
       let m
       if ((m = /^\/posts\/([^/]+)\/files\/(\d+)\/retry$/.exec(p))) { const k = decodeURIComponent(m[1]); await engine.retryFile(k, m[2]); const post = ledger.post(k); return back(post?.request_id ? `/request/${enc(post.request_id)}` : '/') }
+      if ((m = /^\/(?:api\/)?requests?\/([^/]+)\/inputs\/retry$/.exec(p))) { const id = decodeURIComponent(m[1]); const input = await engine.retryInputs(id); return back(`/request/${enc(id)}`, { input }) }
       if ((m = /^\/(?:api\/)?requests?\/([^/]+)\/(accept|pass|select|ack|changes|confirm|close|answer)$/.exec(p))) {
         const id = decodeURIComponent(m[1])
         const act = m[2]

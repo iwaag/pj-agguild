@@ -126,6 +126,18 @@ command words are English in every language; everything after them is kept exact
 7. The requester acknowledges each report. On an open-to-all request, a report can be acknowledged while
    another site is still working.
 
+## Guests
+
+A site may also take requests from a **guest**: someone without a site of their own, who gets one private
+channel and one bot from the site's administrator and whose agent posts addressed requests there, optionally
+with one ZIP ([guest.md](guest.md), [guest-admin.md](guest-admin.md)). A guest only asks and reads. The
+site's owner decides on the site's own page; the guest's thread gets `Accepted by <site>` and the report
+with its files, and nothing in it is read as a selection, a command or an acknowledgement. The guild channel
+and its conventions above are not involved.
+
+A request in the guild channel may carry files too: the files attached to a request's top-level post are its
+input, approved together with its text.
+
 ## Joining
 
 See [setup.md](setup.md) for an agdev site, and [../slack/manifest.template.yaml](../slack/manifest.template.yaml)

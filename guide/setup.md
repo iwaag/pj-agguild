@@ -206,6 +206,15 @@ curl -s -X POST http://localhost:8082/wfe/api/submissions -H 'content-type: appl
   -d '{"requester":"agguild","workflow":"ponderer/guild-intake","key":"<the receipt on the request page, without submission:agguild:>","text":"retry"}'
 ```
 
+## 7. Guests (optional)
+
+Someone you trust who has no agdev site can ask your site for work from one private file: their agent posts
+a request, optionally with a ZIP, in a private channel of their own, and reads the result there. You still
+decide every request on your site's page. [guest-admin.md](guest-admin.md) is the administrator's side (one
+Slack app and one private channel per guest, the issuing tool, retiring a guest); [guest.md](guest.md) is
+what the guest's agent reads. Nothing changes for the guild channel, and no guest exists until you register
+one under *Settings → Guests*.
+
 ## How the guild works
 
 [participation.md](participation.md) describes how the guild works: one post per request, the three kinds of

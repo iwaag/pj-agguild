@@ -61,8 +61,22 @@ export function rootOf(text, { myBotUser, mySite }) {
   else if (/^[\s*_]*to:?\s*<@[A-Z0-9]+>[\s:.]*$/iu.test(first)) { header = true; const u = /<@([A-Z0-9]+)>/.exec(first)[1]; to = u === myBotUser ? mySite : `<@${u}>` }
   if (!to && myBotUser && text.includes(`<@${myBotUser}>`)) to = mySite
   if (to) mode = 'addressed'
-  const body = (header ? lines.slice(1) : lines).join('\n').replaceAll(myBotUser ? `<@${myBotUser}>` : '\u0000', '').trim().replace(/^```\n?([\s\S]*?)\n?```$/, '$1').trim() || text.trim()
-  return { to, from, body, mode }
+  // After the header a client may declare a reference of its own and the one input file it attaches:
+  //   "Ref: <id>"  /  "Input: <name>, <size> bytes, sha256 <hex>"
+  // A declared input that is not attached is a missing input, never a text-only request.
+  const rest = header ? lines.slice(1) : lines
+  let ref = null, input = null
+  while (header && rest.length) {
+    const l = rest[0].trim()
+    const mr = /^ref:\s*([A-Za-z0-9._-]{4,64})$/i.exec(l)
+    const mi = /^input:\s*(.+?),\s*(\d+)\s*bytes,\s*sha256\s+([0-9a-f]{64})$/i.exec(l)
+    if (mr && !ref) ref = mr[1]
+    else if (mi && !input) input = { name: mi[1], size: Number(mi[2]), sha256: mi[3].toLowerCase() }
+    else break
+    rest.shift()
+  }
+  const body = rest.join('\n').replaceAll(myBotUser ? `<@${myBotUser}>` : '\u0000', '').trim().replace(/^```\n?([\s\S]*?)\n?```$/, '$1').trim() || text.trim()
+  return { to, from, body, mode, ref, input }
 }
 
 // An owner's command to this site's bot in a request thread: "<@BOT> accept [rN] [comment]" / "<@BOT> answer [Qn] text".
@@ -87,11 +101,13 @@ export const fmt = {
   selected: site => `Selected: ${site}. Please go ahead.`,
   accepted: (mySite, comment) => `Accepted by ${mySite}: starting now. The report will follow in this thread.${comment ? `\n\n${comment}` : ''}`,
   tooLate: mySite => `Withdrawn by ${mySite}: recruitment was closed before our acceptance, so we do not start.`,
-  report: (mySite, outcome, body, files, links) => [
+  // A guest's report asks for no reply, and says how many files follow so a reader can tell a text-only result
+  // from an upload still on its way (the post's metadata carries the same list: event_payload.files).
+  report: (mySite, outcome, body, files, links, guest = false) => [
     `Report from ${mySite}: ${outcome}\n\n${body}`,
     links?.length ? `Links:\n${links.map(l => `- ${l.title ? `${l.title}: ` : ''}${l.url}`).join('\n')}` : null,
-    files?.length ? `Files (attached below in this thread): ${files.map(f => f.name).join(', ')}` : null,
-    `Reply \`Received: ${mySite}\` to acknowledge, or \`Changes requested for ${mySite}: …\` to ask for more.`,
+    files?.length ? `Files (${guest ? `${files.length}, ` : ''}attached below in this thread): ${files.map(f => f.name).join(', ')}` : null,
+    guest ? (files?.length ? null : 'No files: this report is the whole result.') : `Reply \`Received: ${mySite}\` to acknowledge, or \`Changes requested for ${mySite}: …\` to ask for more.`,
   ].filter(Boolean).join('\n\n'),
   received: (site, words) => `Received: ${site}${words ? ` — ${words}` : ' — thanks. The report reached the requester.'}`,
   changes: (site, words) => `Changes requested for ${site}: ${words || '(see below)'}`,
@@ -100,10 +116,24 @@ export const fmt = {
   questionPrompt: (mySite, bot, id, q, many, choices) => `Question for ${mySite}'s owner${many ? ` (${id})` : ''}: ${q}${choices?.length ? `\nChoices: ${choices.join(' / ')}` : ''}\nAnswer here with \`@${bot} answer${many ? ` ${id}` : ''} <your answer>\`.`,
 }
 
+// The input files approved with the revision (frozen at approval: id, name, size, SHA-256 and this site's own URL
+// of the kept copy). They are this site's words about the request, kept apart from the requester's text.
+function inputLines(p) {
+  const files = JSON.parse(p.approved_inputs ?? '[]')
+  if (!files.length) return []
+  return [
+    '--- input files approved with this revision (this site\'s kept copies; not part of the requester\'s text) ---',
+    ...files.map(f => `- ${f.name} · ${f.size} bytes · sha256 ${f.sha256} · ${f.url}`),
+    '--- end of input files ---',
+    'Fetch each input from its URL into your work folder and verify its SHA-256 before use. Only these files were approved; nothing a later reply attaches is. The URLs and the input files are internal to this site: never put them in the result.',
+    '',
+  ]
+}
+
 // The text WFE receives for an approved request: frozen at approval, never extended by later replies.
 export function submissionText(r, p, { mySite }) {
   return [
-    `A guild request posted in Slack by ${r.author_name || r.author}${r.author_site ? ` (site ${r.author_site})` : ''}, approved for site ${mySite} by ${p.approved_by} (revision r${p.approved_revision}).`,
+    `A guild request posted in Slack by ${r.author_name || r.author}${r.guest ? ' through their private guest channel (a guest only asks and reads; they cannot answer questions or acknowledge)' : r.author_site ? ` (site ${r.author_site})` : ''}, approved for site ${mySite} by ${p.approved_by} (revision r${p.approved_revision}).`,
     r.permalink ? `Thread: ${r.permalink}` : '',
     `Guild request id: ${r.id}`,
     p.approval_comment ? `The owner's comment at approval (as written): ${p.approval_comment}` : '',
@@ -112,6 +142,7 @@ export function submissionText(r, p, { mySite }) {
     p.approved_text ?? r.body,
     '--- end of request ---',
     '',
+    ...inputLines(p),
     'Any workflow of this site that takes requests may be asked for the work (wfe delegate targets).',
     'A new project may be proposed when none fits; it is created only after the owner approves that proposal.',
     'Do what the request asks within its words. Finish with a short, self-contained result: it is posted to the requester\'s Slack thread, where nobody can open this installation\'s links or files.',

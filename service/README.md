@@ -13,7 +13,7 @@ through the local WFE. Plain Node ≥ 24, no packages: `node service/main.mjs`.
 | `engine.mjs` | what the service does with messages, decisions, commands, runs and files |
 | `core.mjs` | WFE (`api/projects`, `api/submissions`, runs and their files, delegations, `api/person/requests`, question answers) and signaller notices |
 | `web.mjs` | pages and the HTTP API |
-| `config.mjs` | `AGDEV_SERVICE_DATA/config.json`: site name, channel, intake, page address |
+| `config.mjs` | `AGDEV_SERVICE_DATA/config.json`: site name, channel, intake, page address, guest bindings |
 | `owner.mjs` | host-local command: set, replace or remove the owner's Slack binding (`owner.json`) |
 | `zip.mjs` | one ZIP for a deliverable whose files need their folders |
 
@@ -35,6 +35,15 @@ through the local WFE. Plain Node ≥ 24, no packages: `node service/main.mjs`.
   that posts for it, so two sites with the same display name stay apart.
 - **Report** (`reports`): one `Report from` post, with its participant, files, links, and its own acknowledgement
   and change request.
+- **Guest bindings** (`config.json` `guests`): one per guest — name, workspace, private channel, the guest
+  bot's user ID, enabled. A name, a channel and a bot each belong to one binding; the regular guild channel
+  cannot be one, and the regular channel cannot be set to a guest's. A request keeps the guest it came
+  through (`requests.guest`) and its channel; every post about it goes there, whatever the settings say later.
+- **Input files** (`inputs`): the files attached to a request's root post, by revision, apart from report
+  files. Their bytes are `files` rows fetched with this site's bot token (with the SHA-256 of the kept copy).
+  A revision may declare its input (`Input: <name>, <size> bytes, sha256 <hex>` after the header; `Ref: <id>`
+  is the client's own reference): a declared input that is not attached, or differs, is incomplete. At
+  approval the list is frozen on the participant (`approved_inputs`: id, name, size, digest, this site's URL).
 - **Files**: `files` are other sites' attachments kept under `AGDEV_SERVICE_DATA/files/<file id>/` (fetched with
   this site's bot token; a redelivered or early file event is the same row); `post_files` are this site's report
   files with their Slack file id and state (`pending` → `uploaded` → `shared`).
@@ -63,7 +72,8 @@ through the local WFE. Plain Node ≥ 24, no packages: `node service/main.mjs`.
 - **Submission.** To the configured intake workflow (`ponderer/guild-intake`), key
   `slack:<team>:<channel>:<root ts>` (`:a2`, … for a later acceptance after changes): submitting again binds to
   the same run (receipt `submission:agguild:<key>`). The text is the approved revision, frozen, with the owner's
-  comment ([guild.mjs](guild.mjs) `submissionText`).
+  comment and, apart from the requester's words, the approved input files with their digests and this site's
+  URLs ([guild.mjs](guild.mjs) `submissionText`).
 - **Following.** Every 30 s: the run's status, the intake's `route.json` (route and why), its delegations
   (children), questions for the person from the intake run or its children (`api/person/requests`), and at the
   end `result.json` (summary, files, bundles, links) or a report file.
@@ -71,6 +81,17 @@ through the local WFE. Plain Node ≥ 24, no packages: `node service/main.mjs`.
   in the request's thread, opening with this bot's mention, posted after the binding and after the prompt it
   answers. Answers go to WFE as `question.answer` with `ifOpen` and the receipt
   `agguild:<team>:<channel>:<ts>`, after re-reading that the question is still open.
+- **Guests.** In a guest binding's channel only a root posted by the registered bot and addressed to this site
+  is a candidate; socket events and history reads go through the same rule, each channel with its own cursor.
+  Replies there are stored as conversation: no command, selection, close or acknowledgement is read, and the
+  site posts no prompt or question there (they are notices and the page). Accepting posts a plain `Accepted
+  by`; the report has the intake's summary, links and selected files only (a short status when there is no
+  summary), says how many files follow (also in the post's metadata, `event_payload.files`) and asks for no
+  reply. When the report and every file are shared the request is `delivered` and its thread is no longer read.
+  A disabled binding takes no new request; posts already owed still go to their thread.
+- **Inputs and acceptance.** Accept reads the root again from Slack (sender, addressee, text, attached files).
+  A difference is a new revision and needs a new decision; an input that is missing, not kept yet or not the
+  declared one refuses the acceptance, and the page offers a retry (`POST /request/<id>/inputs/retry`).
 - **Opening a page changes nothing.** Every change is a POST.
 
 ## HTTP
@@ -79,7 +100,9 @@ through the local WFE. Plain Node ≥ 24, no packages: `node service/main.mjs`.
 | --- | --- |
 | `GET /` | the list: incoming, this site's requests, undelivered posts, connection state, posting form with the three kinds |
 | `GET /request/<id>` | one request: the post and revisions, the decision (revision, intake, submitted text), this site's part (approval, route, run, children, report), questions and proposals, one row per participating site with its reports, files and links, the thread, approvals, Slack commands, the timeline |
-| `GET /request/<id>/file/<file id>` | a file another site attached, kept here |
+| `GET /request/<id>/file/<file id>` | a file kept here: a request's input, or one another site attached (the submitted text gives the intake these URLs for the approved input) |
+| `POST /request/<id>/inputs/retry` | read the root post again and fetch the input files that are not kept yet |
+| `POST /settings/guests {name, channel, bot}`, `POST /settings/guests/<name>/enable\|disable\|remove`, `GET /api/guests` | guest bindings (guide/guest-admin.md) |
 | `GET /settings`, `POST /settings` | site name, channel, intake; the owner binding (read-only) |
 | `GET /api/requests`, `GET /api/requests/<id>` | the same as JSON |
 | `POST /api/requests {text, mode: addressed\|select\|all, to?}` | post a request |

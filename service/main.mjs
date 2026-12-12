@@ -21,7 +21,7 @@ const slack = new Slack({ botToken: env('SLACK_BOT_TOKEN'), appToken: env('SLACK
 const core = new Core({ coreUrl, log })
 const engine = new Engine({ ledger, slack, core, config, log, dataDir: data })
 
-const status = () => ({ socket: engine.state.socket, detail: engine.state.detail, site: config.get().site, channel: config.get().channel, team: engine.me.team, bot: engine.me.user, botName: engine.me.name, intake: config.get().intake, owner: engine.owner() ? { user: engine.owner().user, since: engine.owner().since } : null, undelivered: ledger.undelivered().length })
+const status = () => ({ socket: engine.state.socket, detail: engine.state.detail, site: config.get().site, channel: config.get().channel, team: engine.me.team, bot: engine.me.user, botName: engine.me.name, intake: config.get().intake, guests: config.guests().map(g => ({ name: g.name, channel: g.channel, enabled: g.enabled !== false })), owner: engine.owner() ? { user: engine.owner().user, since: engine.owner().since } : null, undelivered: ledger.undelivered().length })
 serve({ port, engine, ledger, config, core, log, status, dataDir: data })
 
 // The page's own address, as people open it (the service directory knows the node's name).

@@ -1,7 +1,8 @@
 // The guild ledger: one SQLite file in AGDEV_SERVICE_DATA. Everything this site knows about the guild
 // channel and its requests is here; Slack is the transport, WFE owns the runs.
 //
-// A request (one root post) keeps its root, requester, revisions and recruitment. Each site taking part in it is a
+// A request (one root post) keeps its root, requester, revisions and recruitment; `guest` names the guest binding it
+// came through (null for the regular guild channel), and its channel is where every post about it goes. Each site taking part in it is a
 // participant: this site's own participation is the row with pkey 'self'; another site is keyed by the Slack identity
 // that posts for it (its bot user), so two sites whose display names coincide stay apart. Reports belong to a
 // participant, and an acknowledgement or a change request belongs to a report.
@@ -87,6 +88,14 @@ CREATE TABLE IF NOT EXISTS approvals (
   UNIQUE (request_id, kind, subject));
 `
 
+// Schema 3 (agguild p4): the input files of a request's revision (the files attached to its root post), apart from
+// report files. The bytes and their state are the `files` row of the same Slack file id.
+const SCHEMA3 = `
+CREATE TABLE IF NOT EXISTS inputs (
+  request_id TEXT NOT NULL, revision INTEGER NOT NULL, file_id TEXT NOT NULL, at TEXT NOT NULL,
+  PRIMARY KEY (request_id, revision, file_id));
+`
+
 export const now = () => new Date().toISOString()
 export const SELF = 'self'
 
@@ -97,6 +106,7 @@ export class Ledger {
     this.db.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;')
     this.db.exec(SCHEMA)
     this.db.exec(SCHEMA2)
+    this.db.exec(SCHEMA3)
     this.upgrade()
   }
   q(sql) { return this.db.prepare(sql) }
@@ -109,8 +119,11 @@ export class Ledger {
   // In place: P1 ledgers keep their requests, threads, runs, receipts and pending posts.
   upgrade() {
     const have = this.cols('requests')
-    for (const [c, t] of [['mode', 'TEXT'], ['recruit', "TEXT NOT NULL DEFAULT 'open'"], ['close_ts', 'TEXT'], ['close_by', 'TEXT'], ['posted_by', 'TEXT']])
+    for (const [c, t] of [['mode', 'TEXT'], ['recruit', "TEXT NOT NULL DEFAULT 'open'"], ['close_ts', 'TEXT'], ['close_by', 'TEXT'], ['posted_by', 'TEXT'], ['guest', 'TEXT']])
       if (!have.has(c)) this.db.exec(`ALTER TABLE requests ADD COLUMN ${c} ${t}`)
+    // agguild p4: the client's own reference, what a revision declares, a kept file's digest, the frozen input list.
+    for (const [table, c] of [['requests', 'ref'], ['revisions', 'decl'], ['files', 'sha256'], ['participants', 'approved_inputs']])
+      if (!this.cols(table).has(c)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${c} TEXT`)
     if (Number(this.get('schema') ?? 1) >= 2) return
     this.tx(() => {
       for (const r of this.q('SELECT * FROM requests').all()) {
@@ -165,10 +178,11 @@ export class Ledger {
   request(id) { return this.q('SELECT * FROM requests WHERE id=?').get(id) }
   requestByRoot(channel, ts) { return this.q('SELECT * FROM requests WHERE channel=? AND root_ts=?').get(channel, ts) }
   requests() { return this.q('SELECT * FROM requests ORDER BY root_ts DESC').all() }
-  // Requests whose thread is still read: incoming ones not ended here, outgoing ones until every report is acknowledged
+  // Requests whose thread is still read: incoming ones not ended here (a guest's ends at 'delivered': its report and
+  // every promised file shared, with no acknowledgement to wait for), outgoing ones until every report is acknowledged
   // and recruitment closed (or, without a close, for two weeks).
   openRequests() {
-    return this.q(`SELECT * FROM requests WHERE (direction='in' AND state NOT IN ('passed','withdrawn','received','not-selected','other-site','closed','too-late'))
+    return this.q(`SELECT * FROM requests WHERE (direction='in' AND state NOT IN ('passed','withdrawn','received','delivered','not-selected','other-site','closed','too-late'))
       OR (direction='out' AND NOT (state='received' AND recruit='closed') AND created > ?) ORDER BY root_ts`).all(new Date(Date.now() - 14 * 86400_000).toISOString())
   }
   update(id, fields) {
@@ -179,6 +193,10 @@ export class Ledger {
   log(id, what) { this.q('INSERT INTO timeline(request_id, at, what) VALUES(?,?,?)').run(id, now(), what) }
   timeline(id) { return this.q('SELECT at, what FROM timeline WHERE request_id=? ORDER BY id').all(id) }
   revisions(id) { return this.q('SELECT * FROM revisions WHERE request_id=? ORDER BY revision').all(id) }
+  revision(id, rev) { return this.q('SELECT * FROM revisions WHERE request_id=? AND revision=?').get(id, rev) }
+  // The input files of one revision, each with its kept copy's state.
+  inputs(id, rev) { return this.q('SELECT f.* FROM inputs i JOIN files f ON f.file_id=i.file_id WHERE i.request_id=? AND i.revision=? ORDER BY f.name, f.file_id').all(id, rev) }
+  isInput(fid) { return !!this.q('SELECT 1 FROM inputs WHERE file_id=?').get(fid) }
 
   participant(id, pkey) { return this.q('SELECT * FROM participants WHERE request_id=? AND pkey=?').get(id, pkey) }
   participants(id) { return this.q('SELECT * FROM participants WHERE request_id=? ORDER BY local DESC, created').all(id) }
