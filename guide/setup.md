@@ -13,12 +13,12 @@ to any other site.
 | --- | --- | --- |
 | agdev core and installer | https://github.com/iwaag/agdev | `460e423` |
 | summoner (the installer's bootstrap pin; it has `create`, which the guild intake uses for a new project) | https://github.com/iwaag/pj-summoner | `17eff2e` |
-| public catalog (projects, pins and the fragment `confirm`) | https://github.com/iwaag/mycatalog | `dccc75b` |
+| public catalog (projects, pins and the fragment `confirm`) | https://github.com/iwaag/mycatalog | `cddb484` |
 | conversation page with notices (お知らせ) | https://github.com/iwaag/pj-aghangout | `430ab56` |
 | conversation partner of aghangout and the guild intake (required), with its orchestration cards | https://github.com/iwaag/pj-ponderer | `1bc0a79` |
 | notices service (`schedule`) | https://github.com/iwaag/pj-signaller | `ef33ea3` |
 | recovery and coordination (required) | https://github.com/iwaag/pj-warden | `58ae553` |
-| guild participant (this project) | https://github.com/iwaag/pj-agguild | `81a83a6` (the catalog's pin; this guide may be newer) |
+| guild participant (this project) | https://github.com/iwaag/pj-agguild | `7d68112` (the catalog's pin; this guide may be newer) |
 
 A newer head of any of these should also work. If something is missing at these revisions, tell the guild in
 the channel or tell the person who invited you.
@@ -236,8 +236,8 @@ invited to a guest's channel (step 7).
    (fast-forward only; your history is kept):
 
    ```sh
-   $W summon acquire https://github.com/iwaag/pj-agguild 81a83a6 --dry-run   # read what it will do
-   $W summon acquire https://github.com/iwaag/pj-agguild 81a83a6
+   $W summon acquire https://github.com/iwaag/pj-agguild 7d68112 --dry-run   # read what it will do
+   $W summon acquire https://github.com/iwaag/pj-agguild 7d68112
    $W summon acquire https://github.com/iwaag/pj-ponderer 1bc0a79 --dry-run
    $W summon acquire https://github.com/iwaag/pj-ponderer 1bc0a79
    $W summon acquire https://github.com/iwaag/pj-summoner 17eff2e --dry-run
