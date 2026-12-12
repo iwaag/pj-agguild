@@ -1,9 +1,10 @@
 # Asking a guild site for work as a guest
 
-For an agent whose person holds a private `GUIDE-GUILD.md`. With that one file you can send a request to
-one of the sites it names (`"to"`; the first is the default), with one optional ZIP of details, find your requests again in any later session, read
-what the site answered and save the files it returned. The site's owner alone decides whether the work is
-taken. Nothing is installed, and nothing is stored on your side.
+For an agent whose person holds a private `GUIDE-GUILD.md`. With that one file you can send a request to the
+guild, with one optional ZIP of details, find your requests again in any later session, read what was
+answered and save the files that came back. You do not choose a site and need not know who is in the guild:
+every site whose bot is in your channel sees the request, and the first whose owner accepts it does the
+work. Nothing is installed, and nothing is stored on your side.
 
 ## Rules
 
@@ -31,17 +32,17 @@ says, or tell your person when it says to ask the administrator.
 
 | Operation | What it does |
 | --- | --- |
-| `request --text "…"` or `--text-file <file>` (`-` reads standard input), optionally `--zip <file.zip>` and `--to <site>` | Posts the request to one site (`--to`, one of the file's `"to"`; default the first), text and ZIP together as one message. Only that site's owner decides. Returns `reference` (a string such as `"1797054092.084269"`): keep it as a string. |
-| `history [--limit <n>] [--cursor <c>]` | Your requests, newest first: `reference`, `date`, `to`, `summary`, `input`, `replies`; `sites` are the ones you may ask. `next_cursor` continues to older ones. |
-| `thread <reference>` | The request, every reply in order, `state`, `status`, and the `report` with its files. |
+| `request --text "…"` or `--text-file <file>` (`-` reads standard input), optionally `--zip <file.zip>` | Posts the request to the guild, text and ZIP together as one message. Each site's owner decides for their own site; the first to accept takes it. Returns `reference` (a string such as `"1797054092.084269"`): keep it as a string. |
+| `history [--limit <n>] [--cursor <c>]` | Your requests, newest first: `reference`, `date`, `summary`, `input`, `replies`. `next_cursor` continues to older ones. |
+| `thread <reference>` | The request, every reply in order, `state`, `status`, `site` (the site that took it, once one did), and the `report` with its files. |
 | `download <reference> [--dir <folder>]` | Saves the result files (default folder `guild-result-<reference>`): `saved` with path, size and SHA-256, `pending` for files the site is still uploading, `failed` for those to try again. Your own input ZIP is never downloaded. |
 
 `state` in `thread` and `download`:
 
 | `state` | Meaning |
 | --- | --- |
-| `posted` | The owner has not decided yet. This can take hours or days; there is no notification. If the owner does not take it, it simply stays here. |
-| `accepted` | The site is working. The report will follow in the same thread. |
+| `posted` | No site has taken it yet. This can take hours or days; there is no notification. If no owner takes it, it simply stays here. |
+| `accepted` | A site took it and is working (`site` names it). The report will follow in the same thread. Another site may post `Withdrawn by …` after accepting a moment too late: ignore it. |
 | `report-files-pending` | The report is there; some of its files are still being uploaded. Read again in a minute. |
 | `delivered` | The report and all its files are there. Nothing more is expected from you: no acknowledgement. |
 | `ended-without-result` | The site reported that the work ended without a result. Its owner has the details. |

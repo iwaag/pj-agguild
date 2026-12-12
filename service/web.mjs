@@ -15,7 +15,7 @@ const STATE_TEXT = {
   candidate: 'Waiting for your decision', passed: 'Passed', offered: 'Offered; waiting for the requester to select a site',
   selected: 'Selected', accepting: 'Accepted; confirming in the thread before starting', started: 'Starting the run', running: 'Running', reporting: 'Posting the report', reported: 'Reported; waiting for the acknowledgement',
   received: 'Received', delivered: 'Delivered to the guest (report and files shared; no acknowledgement expected)', 'changes-requested': 'Changes requested', withdrawn: 'Withdrawn', 'not-selected': 'Another site was selected', 'other-site': 'Addressed to another site',
-  closed: 'Recruitment closed before a decision here', 'too-late': 'Accepted after recruitment closed; not started',
+  closed: 'Recruitment closed before a decision here', 'too-late': 'Accepted after recruitment closed; not started', taken: 'Another site accepted first',
   posting: 'Posting', posted: 'Posted; waiting for sites', 'in-progress': 'In progress', working: 'Working', seen: 'Seen',
 }
 
@@ -25,7 +25,7 @@ const CSS = `
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif}
 main{max-width:62rem;margin:0 auto;padding:1rem}a{color:var(--acc)}h1{font-size:1.35rem;margin:.2rem 0 1rem}h2{font-size:1.05rem;margin:1.4rem 0 .5rem}h3{font-size:.98rem;margin:.2rem 0}
 .card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:.8rem 1rem;margin:.5rem 0}
-.mut{color:var(--mut);font-size:.9em}.state{font-weight:600}.st-candidate,.st-reported,.st-offered{color:var(--warn)}.st-received,.st-delivered{color:var(--ok)}.st-passed,.st-withdrawn,.st-not-selected,.st-other-site,.st-closed,.st-too-late{color:var(--mut)}
+.mut{color:var(--mut);font-size:.9em}.state{font-weight:600}.st-candidate,.st-reported,.st-offered{color:var(--warn)}.st-received,.st-delivered{color:var(--ok)}.st-passed,.st-withdrawn,.st-not-selected,.st-other-site,.st-closed,.st-too-late,.st-taken{color:var(--mut)}
 pre{white-space:pre-wrap;word-break:break-word;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:.6rem;margin:.4rem 0;font:13px/1.45 ui-monospace,monospace}
 button{font:inherit;padding:.35rem .9rem;border-radius:6px;border:1px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer}button.primary{background:var(--acc);border-color:var(--acc);color:#fff}
 textarea,input,select{font:inherit;width:100%;padding:.4rem;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--fg)}
@@ -155,7 +155,7 @@ export function serve({ port, engine, ledger, config, core, log, status, dataDir
         <p>Intake agent: <b>${esc(c.intake ?? '(none set: Settings)')}</b><br><span class="mut">It decides after your acceptance whether to answer directly, ask one of this site's workflows or propose a new project (which needs your second approval here).</span><br>
         It may ask any workflow of this site that takes requests, or propose a new project.</p>
         <form method="post" action="/request/${enc(id)}/accept"><input type="hidden" name="revision" value="${r.revision}">
-          <p class="mut">${r.guest ? `A guest request: Accept posts a short “Accepted by ${esc(c.site)}” in the guest's thread and starts. Your comment, questions and approvals stay on this site; the guest can only ask and read.` : r.mode === 'addressed' ? 'Addressed to this site: Accept says so in the thread and starts.' : r.mode === 'all' ? 'Open to all: Accept says so in the thread and starts at once, unless the requester closed recruitment first.' : 'Open, select one: Accept posts an offer; the run starts only after the requester selects this site.'} Nothing has been submitted yet; no agent has read the request.</p>
+          <p class="mut">${r.guest ? `A guest request: every site in the guest's channel sees it, and the first acceptance in the thread takes it. Accept posts a short “Accepted by ${esc(c.site)}” in the guest's thread and starts, unless another site accepted first. Your comment, questions and approvals stay on this site; the guest can only ask and read.` : r.mode === 'addressed' ? 'Addressed to this site: Accept says so in the thread and starts.' : r.mode === 'all' ? 'Open to all: Accept says so in the thread and starts at once, unless the requester closed recruitment first.' : 'Open, select one: Accept posts an offer; the run starts only after the requester selects this site.'} Nothing has been submitted yet; no agent has read the request.</p>
           ${inputsHtml(r, input)}
           <input name="comment" placeholder="${r.guest ? 'Optional comment for the intake, kept with the approval (not posted to the guest)' : 'Optional comment, posted with the acceptance and kept with the approval'}">
           <div class="mut" style="margin-top:.4rem">Text that would be submitted to the intake (revision r${r.revision}):</div><pre>${esc(preview)}</pre>

@@ -27,7 +27,7 @@ through the local WFE. Plain Node ≥ 24, no packages: `node service/main.mjs`.
 
 ## Records
 
-- **Request** (`requests`): one root post, its requester, revisions, kind (`mode`: addressed, select, all) and
+- **Request** (`requests`): one root post, its requester, revisions, kind (`mode`: addressed, select, all, guest) and
   recruitment (`recruit` open/closed, the close's ts).
 - **Participant** (`participants`): one site's part in a request. This site's own part in an incoming request is
   the row `self` (state, approved revision and text, approver, comment and how it came — page or the Slack message
@@ -37,7 +37,7 @@ through the local WFE. Plain Node ≥ 24, no packages: `node service/main.mjs`.
   and change request.
 - **Guest channels**: every private channel this site's bot is in, other than the guild channel (read from
   Slack at start and on each reconcile; a message from a new private channel adds it at once). Being invited
-  is the administrator's decision that the channel's guest may ask this site; nothing is configured here. A
+  is the administrator's decision that this site answers the channel's guest; nothing is configured here. A
   request keeps the guest name it came with (`requests.guest`: the header's `Request from <guest>`, else the
   sender's name) and its channel; every post about it goes there.
 - **Input files** (`inputs`): the files attached to a request's root post, by revision, apart from report
@@ -82,12 +82,15 @@ through the local WFE. Plain Node ≥ 24, no packages: `node service/main.mjs`.
   in the request's thread, opening with this bot's mention, posted after the binding and after the prompt it
   answers. Answers go to WFE as `question.answer` with `ifOpen` and the receipt
   `agguild:<team>:<channel>:<ts>`, after re-reading that the question is still open.
-- **Guests.** In a guest channel a root addressed to this site is a candidate, whoever in the channel posted it; socket events and history reads go through the same rule, each channel with its own cursor.
+- **Guests.** In a guest channel every root (`mode` guest) is a candidate, whoever in the channel posted it, unless it is addressed to another site; socket events and history reads go through the same rule, each channel with its own cursor.
   Replies there are stored as conversation: no command, selection, close or acknowledgement is read, and the
   site posts no prompt or question there (they are notices and the page). Accepting posts a plain `Accepted
   by`; the report has the intake's summary, links and selected files only (a short status when there is no
   summary), says how many files follow (also in the post's metadata, `event_payload.files`) and asks for no
   reply. When the report and every file are shared the request is `delivered` and its thread is no longer read.
+  The first site whose `Accepted by` reaches the thread takes the request: another site's acceptance closes this
+  site's part (`taken`), and before submitting, an accepting site reads the thread again and withdraws with
+  `Withdrawn by <site>: <other> accepted first` when another acceptance came earlier (`requests.taken_by`).
   Removing this site's bot from the channel ends it; posts already owed are retried to their thread.
 - **Inputs and acceptance.** Accept reads the root again from Slack (sender, addressee, text, attached files).
   A difference is a new revision and needs a new decision; an input that is missing, not kept yet or not the

@@ -122,7 +122,7 @@ export class Ledger {
     for (const [c, t] of [['mode', 'TEXT'], ['recruit', "TEXT NOT NULL DEFAULT 'open'"], ['close_ts', 'TEXT'], ['close_by', 'TEXT'], ['posted_by', 'TEXT'], ['guest', 'TEXT']])
       if (!have.has(c)) this.db.exec(`ALTER TABLE requests ADD COLUMN ${c} ${t}`)
     // agguild p4: the client's own reference, what a revision declares, a kept file's digest, the frozen input list.
-    for (const [table, c] of [['requests', 'ref'], ['revisions', 'decl'], ['files', 'sha256'], ['participants', 'approved_inputs']])
+    for (const [table, c] of [['requests', 'ref'], ['requests', 'taken_by'], ['revisions', 'decl'], ['files', 'sha256'], ['participants', 'approved_inputs']])
       if (!this.cols(table).has(c)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${c} TEXT`)
     if (Number(this.get('schema') ?? 1) >= 2) return
     this.tx(() => {
@@ -182,7 +182,7 @@ export class Ledger {
   // every promised file shared, with no acknowledgement to wait for), outgoing ones until every report is acknowledged
   // and recruitment closed (or, without a close, for two weeks).
   openRequests() {
-    return this.q(`SELECT * FROM requests WHERE (direction='in' AND state NOT IN ('passed','withdrawn','received','delivered','not-selected','other-site','closed','too-late'))
+    return this.q(`SELECT * FROM requests WHERE (direction='in' AND state NOT IN ('passed','withdrawn','received','delivered','not-selected','other-site','closed','too-late','taken'))
       OR (direction='out' AND NOT (state='received' AND recruit='closed') AND created > ?) ORDER BY root_ts`).all(new Date(Date.now() - 14 * 86400_000).toISOString())
   }
   update(id, fields) {

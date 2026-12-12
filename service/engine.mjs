@@ -7,7 +7,8 @@
 //   accepting → too-late (the requester closed before our acceptance)
 //   started → running → reporting → reported → received | changes-requested;   other-site; withdrawn; not-selected
 //   a guest's request (requests.guest): candidate → accepting → started → running → reporting → reported →
-//   delivered (the report and every promised file shared; a guest acknowledges nothing)
+//   delivered (the report and every promised file shared; a guest acknowledges nothing). A guest's request goes to
+//   every site in the channel; the first acceptance in the thread takes it: candidate → taken, accepting → taken
 // Outgoing request (this site asks): one participant per answering site (keyed by its Slack identity):
 //   offered → selected → working → reported (each report acknowledged on its own); the request: posted → offered →
 //   in-progress → reported → received, and recruitment open → closed.
@@ -160,8 +161,9 @@ export class Engine {
     if (state === 'candidate') { await this.noticeDecision(id); await this.promptAccept(id) }
   }
 
-  // A root in a guest channel: a candidate when it is addressed to this site, whoever in the channel posted it (who
-  // is in the channel is the administrator's decision; whether to take it is the owner's). Anything else is not one.
+  // A root in a guest channel is a request to every site whose bot is in the channel, whoever there posted it (who is
+  // in the channel is the administrator's decision; whether to take it is each owner's). The first site whose
+  // acceptance reaches the thread takes it; the others close their part. A post addressed to another site is no request here.
   async guestRoot(channel, m, mine) {
     const id = this.rid(channel, m.ts)
     if (this.ledger.request(id)) return
@@ -170,19 +172,19 @@ export class Engine {
     if (/^\s*\/[a-z]+\b/i.test(m.text ?? '')) return
     const parsed = rootOf(m.text ?? '', { myBotUser: null, mySite: this.site })
     const { to, body } = parsed
-    if (to !== this.site) return ignore(to ? `addressed to ${to}` : `not addressed to ${this.site}`)
+    if (to && to !== this.site) return ignore(`addressed to ${to}`)
     // The guest's name: the request's own header, else the sender's Slack name.
     const gname = parsed.from ?? cleanSite(await this.name(m.user) ?? m.user ?? m.bot_id ?? 'guest')
     const chName = this.guestChannels.get(channel)
     const permalink = await this.slack.call('chat.getPermalink', { channel, message_ts: m.ts }).then(j => j.permalink).catch(() => null)
     this.ledger.tx(() => {
       this.ledger.q(`INSERT INTO requests(id, direction, team, channel, root_ts, author, author_name, author_site, to_site, mode, text, body, state, created, updated, permalink, guest)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, 'in', this.me.team, channel, m.ts, m.user ?? m.bot_id, `${gname} (guest)`, gname, to, 'addressed', m.text ?? '', body, 'candidate', now(), now(), permalink, gname)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, 'in', this.me.team, channel, m.ts, m.user ?? m.bot_id, `${gname} (guest)`, gname, null, 'guest', m.text ?? '', body, 'candidate', now(), now(), permalink, gname)
       this.ledger.q('UPDATE requests SET ref=? WHERE id=?').run(parsed.ref, id)
       this.ledger.q('INSERT INTO revisions(request_id, revision, text, at, decl) VALUES(?,?,?,?,?)').run(id, 1, body, now(), declOf(parsed))
       this.ledger.part(id, SELF, { state: 'candidate', site: this.site })
     })
-    this.ledger.log(id, `guest request seen: from ${gname} in the guest channel${chName && chName !== channel ? ` #${chName}` : ` ${channel}`}, addressed to ${this.site}; decided on this page only`)
+    this.ledger.log(id, `guest request seen: from ${gname} in the guest channel${chName && chName !== channel ? ` #${chName}` : ` ${channel}`}, for every site in the channel; decided on this page only, and the first acceptance in the thread takes it`)
     this.inputsSeen(id, 1, m, parsed)
     await this.noticeDecision(id)
   }
@@ -237,9 +239,27 @@ export class Engine {
   }
 
   // A reply in a guest thread is conversation, whoever wrote it and whatever it says.
+  // The one exception: another site's "Accepted by <site>" (not the guest's own post) means that site took it.
   async guestReply(r, m) {
-    const who = (m.user ?? m.bot_id) === r.author ? r.author_site ?? 'the guest' : await this.name(m.user) ?? m.bot_id
+    const byGuest = (m.user ?? m.bot_id) === r.author
+    const who = byGuest ? r.author_site ?? 'the guest' : await this.name(m.user) ?? m.bot_id
     this.ledger.log(r.id, `reply by ${who}: “${short(m.text)}”${m.files?.length ? ` (with ${m.files.length} file(s), which are not part of the request)` : ''}`)
+    const k = replyKind(m.text)
+    if (!byGuest && k.kind === 'accepted' && k.site && k.site !== this.site) return this.takenBy(r.id, k.site, m.ts)
+  }
+
+  // Another site accepted a guest's request first: a part not yet started here closes; one accepted here waits for
+  // confirmStart, which compares the two acceptances in the thread.
+  async takenBy(id, site, ts) {
+    const r = this.ledger.request(id)
+    if (r.mode !== 'guest') return
+    if (!r.taken_by) this.ledger.update(id, { taken_by: site })
+    const s = this.ledger.self(id)
+    if (!['candidate', 'changes-requested'].includes(s?.state)) return
+    this.setSelf(id, { state: 'taken' })
+    this.ledger.log(id, `${site} accepted this guest request first: nothing to decide here`)
+    this.closePrompts(id, 'taken')
+    await this.unnotice(id, `taken by ${site}`)
   }
 
   // The request's own state for incoming requests mirrors this site's participation.
@@ -261,7 +281,7 @@ export class Engine {
     const has = filesOf(m).map(f => f.id)
     const sameFiles = had.length === has.length && has.every(f => had.includes(f))
     const sameDecl = (declOf(parsed) ?? null) === (this.ledger.revision(r.id, r.revision)?.decl ?? null)
-    if (body === r.body && sameFiles && sameDecl && !(r.guest && to !== this.site)) return
+    if (body === r.body && sameFiles && sameDecl && !(r.guest && to && to !== this.site)) return
     // An unedited post whose files only now show (an event that came without them) completes the same revision.
     if (body === r.body && sameDecl && !m.edited && had.every(f => has.includes(f)) && ['candidate', 'other-site'].includes(this.ledger.self(r.id)?.state)) return this.inputsSeen(r.id, r.revision, m, parsed)
     const revision = r.revision + 1
@@ -275,9 +295,9 @@ export class Engine {
       this.setSelf(r.id, { state: 'candidate', approved_revision: null, approved_text: null, approved_by: null, approved_at: null, approval_comment: null, approval_via: null })
       this.ledger.log(r.id, `the post was edited (revision ${revision}): the approval of revision ${s.approved_revision} no longer holds; decide again`)
     } else this.ledger.log(r.id, `the post was edited (revision ${revision})`)
-    if (r.guest && to !== this.site && this.ledger.self(r.id)?.state === 'candidate') {
+    if (r.guest && to && to !== this.site && this.ledger.self(r.id)?.state === 'candidate') {
       this.setSelf(r.id, { state: 'withdrawn' })
-      this.ledger.log(r.id, `the edited post is no longer addressed to ${this.site}: withdrawn, nothing starts`)
+      this.ledger.log(r.id, `the edited post is now addressed to ${to}: withdrawn, nothing starts`)
       return this.unnotice(r.id, 'the request was withdrawn')
     }
     if (this.ledger.self(r.id)?.state === 'candidate') { await this.noticeDecision(r.id); await this.promptAccept(r.id) }
@@ -446,7 +466,8 @@ export class Engine {
     if (s?.approved_revision === rev && ['offered', 'selected', 'accepting', ...STARTED].includes(s.state)) return { already: true, state: s.state }
     if (!['candidate', 'changes-requested'].includes(s?.state)) throw fail(409, `this site's part is ${s?.state}; nothing to accept`)
     if (rev !== r.revision) throw fail(409, `the request changed since it was shown (revision ${r.revision}, the decision named ${revision}); decide again on the current revision`)
-    if (r.recruit === 'closed' && r.mode !== 'addressed') throw fail(409, 'the requester closed recruitment; this request takes no more sites')
+    if (r.mode === 'guest' && r.taken_by) throw fail(409, `${r.taken_by} already accepted this guest request; nothing to accept`)
+    if (r.recruit === 'closed' && !['addressed', 'guest'].includes(r.mode)) throw fail(409, 'the requester closed recruitment; this request takes no more sites')
     if (!this.intake) throw fail(409, 'no intake workflow is set (Settings)')
     // What is approved is what Slack holds now: read the root again (sender, addressee, text, attached files) and
     // require the displayed revision's input to be whole. A change makes a new revision, which needs its own decision.
@@ -561,6 +582,26 @@ export class Engine {
     const p = s.accept_key && this.ledger.post(s.accept_key)
     if (p?.state !== 'sent' || !p.ts) return
     // Thread order decides a race with the requester's close: read the thread now, not only what was seen.
+    if (r.mode === 'guest') {
+      let first = null
+      try {
+        const msgs = await this.slack.all('conversations.replies', { channel: r.channel, ts: r.root_ts }, 'messages')
+        for (const m of msgs) {
+          if (m.ts === r.root_ts || (m.user ?? m.bot_id) === r.author) continue
+          const k = replyKind(m.text)
+          if (k.kind === 'accepted' && k.site && (!first || tsNum(m.ts) < tsNum(first.ts))) first = { ts: m.ts, site: k.site }
+        }
+      } catch (e) { this.log(`checking ${id} for an earlier acceptance: ${e.message}`); return } // retried by follow()
+      if (first && first.site !== this.site && tsNum(first.ts) < tsNum(p.ts)) {
+        this.ledger.update(id, { taken_by: first.site })
+        this.setSelf(id, { state: 'taken', accept_ts: p.ts })
+        this.ledger.log(id, `${first.site} accepted this guest request before our acceptance reached the thread: nothing is submitted`)
+        await this.send(`${id}:taken`, id, 'declined', r.root_ts, fmt.taken(this.site, first.site))
+        return
+      }
+      this.setSelf(id, { state: 'started', accept_ts: p.ts })
+      return this.submit(id)
+    }
     let closeTs = r.close_ts
     if (r.mode !== 'addressed') {
       try {

@@ -210,7 +210,7 @@ curl -s -X POST http://localhost:8082/wfe/api/submissions -H 'content-type: appl
 
 Someone you trust who has no agdev site can ask guild sites for work from one private file: their agent posts
 a request, optionally with a ZIP, in a private channel of their own, and reads the result there. You still
-decide every request addressed to your site on your site's page. [guest-admin.md](guest-admin.md) is the
+decide on your site's page whether to take each one; the first site to accept takes it. [guest-admin.md](guest-admin.md) is the
 administrator's side (one Slack app and one private channel per guest, the issuing tool, retiring a guest); [guest.md](guest.md) is
 what the guest's agent reads. Nothing changes for the guild channel. Your site takes a guest's requests once
 its bot is invited to that guest's private channel; there is nothing to set up on the site.

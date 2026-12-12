@@ -42,6 +42,7 @@ export const MODES = {
   addressed: 'Addressed to one site',
   select: 'Open: sites offer, the requester selects one',
   all: 'Open to all: every site whose owner accepts starts, no selection',
+  guest: 'A guest\'s request to every site in its channel: the first site whose owner accepts takes it',
 }
 const ALL_WORDS = /open\s+to\s+all|no\s+selection|every\s+(?:accepting\s+)?site|all\s+sites/i
 
@@ -100,6 +101,7 @@ export const fmt = {
   offer: (mySite, scope) => `Offer from ${mySite}: our owner approved taking this${scope ? ` (${scope})` : ''}. Reply \`Selected: ${mySite}\` to choose us; nothing starts before that.`,
   selected: site => `Selected: ${site}. Please go ahead.`,
   accepted: (mySite, comment) => `Accepted by ${mySite}: starting now. The report will follow in this thread.${comment ? `\n\n${comment}` : ''}`,
+  taken: (mySite, other) => `Withdrawn by ${mySite}: ${other} accepted first, so we do not start.`,
   tooLate: mySite => `Withdrawn by ${mySite}: recruitment was closed before our acceptance, so we do not start.`,
   // A guest's report asks for no reply, and says how many files follow so a reader can tell a text-only result
   // from an upload still on its way (the post's metadata carries the same list: event_payload.files).

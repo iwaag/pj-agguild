@@ -2,7 +2,7 @@
 """Guild guest client (pj-agguild, guide/guest.md): ask a guild site for work and read the answers.
 
     python3 guild_guest.py <GUIDE-GUILD.md> request  (--text "…" | --text-file <file|->) [--zip <file.zip>]
-                                                     [--to <site>] [--ref <ref> [--file-id <F…>]]
+                                                     [--ref <ref> [--file-id <F…>]]
     python3 guild_guest.py <GUIDE-GUILD.md> history  [--limit <n>] [--cursor <cursor>]
     python3 guild_guest.py <GUIDE-GUILD.md> thread   <reference>
     python3 guild_guest.py <GUIDE-GUILD.md> download <reference> [--dir <folder>]
@@ -136,13 +136,9 @@ def load(path):
             break
     if not cfg:
         raise Problem("the private file has no JSON block with a bot_token")
-    missing = [k for k in ("guest", "team", "channel", "to", "bot_token") if not str(cfg.get(k) or "").strip()]
+    missing = [k for k in ("guest", "team", "channel", "bot_token") if not str(cfg.get(k) or "").strip()]
     if missing or "<" in str(cfg["bot_token"]):
         raise Problem("the private file is not filled in: " + (", ".join(missing) or "bot_token is a placeholder"))
-    sites = cfg["to"] if isinstance(cfg["to"], list) else [cfg["to"]]
-    cfg["sites"] = [str(s).strip().lower() for s in sites if str(s).strip()]
-    if not cfg["sites"]:
-        raise Problem("the private file names no site in \"to\"")
     _token = str(cfg["bot_token"]).strip()
     me = slack("auth.test")
     if me.get("team_id") != cfg["team"]:
@@ -163,10 +159,10 @@ def one_line(text, n=120):
 def parse_root(text):
     """A request as this client writes it: header, optional Ref and Input lines, a blank line, the text."""
     lines = (text or "").split("\n")
-    head = re.match(r"^\s*request\s+from\s+@?(\S+)\s+to:?\s+@?(\S+?)[.:,]*\s*$", lines[0], re.I) or re.match(r"^\s*to:?\s+@?(\S+?)[.:,]*\s*$", lines[0], re.I)
+    head = re.match(r"^\s*request\s+from\s+@?(\S+?)(?:\s+to:?\s+@?(\S+?))?[.:,]*\s*$", lines[0], re.I)
     if not head:
         return None
-    out = {"to": head.group(head.lastindex).lower(), "ref": None, "input": None}
+    out = {"ref": None, "input": None}
     rest = lines[1:]
     while rest:
         line = rest[0].strip()
@@ -251,12 +247,12 @@ def check_zip(path, private_path):
 
 
 def posted(cfg, m, ref, input_, file_id=None, already=False):
-    out = {"ok": True, "reference": m["ts"], "ref": ref, "to": cfg["target"], "posted": iso(m["ts"]), "input": input_}
+    out = {"ok": True, "reference": m["ts"], "ref": ref, "posted": iso(m["ts"]), "input": input_}
     if file_id:
         out["input"] = dict(input_ or {}, file_id=file_id)
     if already:
         out["note"] = "this request was already in the channel; nothing was sent again"
-    out["next"] = "the site's owner decides whether to take it; read `thread <reference>` later for the status and the report"
+    out["next"] = "every guild site in your channel sees it; the first whose owner takes it does the work. Read `thread <reference>` later for the status and the report"
     return out
 
 
@@ -272,10 +268,6 @@ def op_request(cfg, args):
         raise Problem("the request text contains the bot token: remove it")
     if len(text) > MAX_TEXT:
         raise Problem(f"the request text is {len(text)} characters; keep it under {MAX_TEXT} and put the details in the ZIP")
-    target = (args.to or cfg["sites"][0]).strip().lower()
-    if target not in cfg["sites"]:
-        raise Problem(f"--to {target}: this file lets you ask {', '.join(cfg['sites'])}")
-    cfg["target"] = target
     ref = args.ref or secrets.token_hex(5)
     if not re.match(r"^[A-Za-z0-9._-]{4,64}$", ref):
         raise Problem("--ref: 4 to 64 letters, digits, . _ -")
@@ -289,7 +281,7 @@ def op_request(cfg, args):
             ts = shared_ts(cfg, args.file_id)
             if ts:
                 return posted(cfg, {"ts": ts}, ref, input_, args.file_id, already=True)
-    head = [f"Request from {cfg['guest']} to {target}", f"Ref: {ref}"]
+    head = [f"Request from {cfg['guest']}", f"Ref: {ref}"]
     if input_:
         head.append(f"Input: {input_['name']}, {input_['size']} bytes, sha256 {input_['sha256']}")
     message = "\n".join(head) + "\n\n" + text
@@ -350,14 +342,14 @@ def op_history(cfg, args):
             other += 1
             continue
         files = files_of(m)
-        item = {"reference": m["ts"], "date": iso(m["ts"]), "to": root["to"], "ref": root["ref"], "summary": one_line(root["body"]),
+        item = {"reference": m["ts"], "date": iso(m["ts"]), "ref": root["ref"], "summary": one_line(root["body"]),
                 "input": file_brief(files[0]) if files else (dict(root["input"], attached=False) if root["input"] else None),
                 "replies": m.get("reply_count", 0)}
         if m.get("latest_reply"):
             item["latest_reply"] = iso(m["latest_reply"])
         requests.append(item)
     cursor = (out.get("response_metadata") or {}).get("next_cursor") or None
-    return {"ok": True, "guest": cfg["guest"], "sites": cfg["sites"], "requests": requests, "other_messages": other, "next_cursor": cursor,
+    return {"ok": True, "guest": cfg["guest"], "requests": requests, "other_messages": other, "next_cursor": cursor,
             "note": "newest first; `thread <reference>` gives a request's status and report" + ("; pass --cursor <next_cursor> for older requests" if cursor else "")}
 
 
@@ -385,7 +377,7 @@ def read_thread(cfg, reference):
         raise Problem("no request has that reference in this channel (see `history`)")
     msgs.sort(key=lambda m: float(m["ts"]))
     parent, replies = msgs[0], msgs[1:]
-    root = parse_root(parent.get("text")) or {"to": None, "ref": None, "input": None, "body": parent.get("text") or ""}
+    root = parse_root(parent.get("text")) or {"ref": None, "input": None, "body": parent.get("text") or ""}
     input_ids = {f["id"] for f in files_of(parent)}
     report, accepted, site_user = None, None, None
     for m in replies:
@@ -393,11 +385,11 @@ def read_thread(cfg, reference):
         if m.get("user") == cfg["me"]:
             m["_kind"] = "message"   # this guest's own words are conversation, whatever they say
             continue
-        if m["_kind"] == "report":
+        # Several sites may see the request; the first acceptance takes it, and only that site reports.
+        if m["_kind"] == "accepted" and not accepted:
+            accepted, site_user = m, site_user or m.get("user")
+        elif m["_kind"] == "report" and (not site_user or m.get("user") == site_user):
             report, site_user = m, m.get("user")
-        elif m["_kind"] == "accepted":
-            accepted = m
-            site_user = site_user or m.get("user")
     result_files = []
     if site_user:
         for m in replies:
@@ -422,10 +414,11 @@ def read_thread(cfg, reference):
     elif report:
         state, status = "delivered", "the report is posted" + (f" with its {len(result_files)} file(s): `download <reference>` saves them" if result_files else "; it has no files")
     elif accepted:
-        state, status = "accepted", "the site accepted the request and is working on it; the report will follow in this thread"
+        state, status = "accepted", "a site accepted the request and is working on it; the report will follow in this thread"
     else:
-        state, status = "posted", "posted; the site's owner has not decided yet"
-    return {"parent": parent, "root": root, "replies": replies, "report": report, "site_user": site_user, "result_files": result_files,
+        state, status = "posted", "posted; no site has taken it yet"
+    taker = re.match(r"^[\s*_>]*accepted\s+by\s+@?([A-Za-z0-9._-]+)", (accepted or {}).get("text") or "", re.I)
+    return {"parent": parent, "root": root, "site": taker.group(1) if taker else None, "replies": replies, "report": report, "site_user": site_user, "result_files": result_files,
             "expected": expected, "pending": pending, "state": state, "status": status}
 
 
@@ -433,8 +426,8 @@ def op_thread(cfg, args):
     t = read_thread(cfg, args.reference)
     parent, root = t["parent"], t["root"]
     files = files_of(parent)
-    out = {"ok": True, "reference": parent["ts"], "state": t["state"], "status": t["status"],
-           "request": {"date": iso(parent["ts"]), "to": root["to"], "ref": root["ref"], "text": root["body"],
+    out = {"ok": True, "reference": parent["ts"], "state": t["state"], "status": t["status"], "site": t["site"],
+           "request": {"date": iso(parent["ts"]), "ref": root["ref"], "text": root["body"],
                        "input": file_brief(files[0]) if files else (dict(root["input"], attached=False) if root["input"] else None)},
            "replies": [{"date": iso(m["ts"]), "from": "you" if m.get("user") == cfg["me"] else "site" if m.get("user") == t["site_user"] else m.get("user") or m.get("bot_id"),
                         "kind": m["_kind"], "text": m.get("text") or "", **({"files": [file_brief(f) for f in files_of(m)]} if files_of(m) else {})} for m in t["replies"]]}
@@ -490,7 +483,6 @@ def main():
     p.add_argument("--text")
     p.add_argument("--text-file", help="a file with the request text, or - for standard input")
     p.add_argument("--zip", help="one ZIP archive with the request's details")
-    p.add_argument("--to", help="the site to ask, one of the file's \"to\" (default: the first)")
     p.add_argument("--ref", help="the ref of an earlier, uncertain send: look for it before sending again")
     p.add_argument("--file-id", help="the file_id an uncertain send reported")
     p = sub.add_parser("history", help="list this guest's requests, newest first")
