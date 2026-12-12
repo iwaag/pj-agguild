@@ -13,12 +13,12 @@ to any other site.
 | --- | --- | --- |
 | agdev core and installer | https://github.com/iwaag/agdev | `460e423` |
 | summoner (the installer's bootstrap pin; it has `create`, which the guild intake uses for a new project) | https://github.com/iwaag/pj-summoner | `17eff2e` |
-| public catalog (projects, pins and the fragment `confirm`) | https://github.com/iwaag/mycatalog | `b95b530` |
+| public catalog (projects, pins and the fragment `confirm`) | https://github.com/iwaag/mycatalog | `af975ce` |
 | conversation page with notices (お知らせ) | https://github.com/iwaag/pj-aghangout | `430ab56` |
-| conversation partner of aghangout and the guild intake (required), with its orchestration cards | https://github.com/iwaag/pj-ponderer | `b70e633` |
+| conversation partner of aghangout and the guild intake (required), with its orchestration cards | https://github.com/iwaag/pj-ponderer | `1bc0a79` |
 | notices service (`schedule`) | https://github.com/iwaag/pj-signaller | `ef33ea3` |
 | recovery and coordination (required) | https://github.com/iwaag/pj-warden | `58ae553` |
-| guild participant (this project) | https://github.com/iwaag/pj-agguild | `9fa817d` (the catalog's pin; this guide may be newer) |
+| guild participant (this project) | https://github.com/iwaag/pj-agguild | `a64543e` (the catalog's pin; this guide may be newer) |
 
 A newer head of any of these should also work. If something is missing at these revisions, tell the guild in
 the channel or tell the person who invited you.
@@ -226,15 +226,20 @@ request, offers and selection, closing, owner commands, reports with files and a
 A site that joined with the P1 guide (agguild `d17a091` or `afaf87d`) updates in place. Its ledger, open
 requests and pending posts are kept: the service upgrades them on start.
 
+A site already on a later revision (agguild `9fa817d` or newer) needs only step 1 to reach this one: agguild
+and ponderer together, because the new guild service lists a request's approved input files in the text it
+submits and the new intake reads them. Its Slack app needs no change, and no guest exists until one is
+registered (step 7).
+
 1. **Projects.** Bring agguild, ponderer and summoner to the revisions above (summoner's `create` lets the intake
    make a new project you approve; without it the intake still answers and asks your site's workflows). Each moves your site's copy forward
    (fast-forward only; your history is kept):
 
    ```sh
-   $W summon acquire https://github.com/iwaag/pj-agguild 9fa817d --dry-run   # read what it will do
-   $W summon acquire https://github.com/iwaag/pj-agguild 9fa817d
-   $W summon acquire https://github.com/iwaag/pj-ponderer b70e633 --dry-run
-   $W summon acquire https://github.com/iwaag/pj-ponderer b70e633
+   $W summon acquire https://github.com/iwaag/pj-agguild a64543e --dry-run   # read what it will do
+   $W summon acquire https://github.com/iwaag/pj-agguild a64543e
+   $W summon acquire https://github.com/iwaag/pj-ponderer 1bc0a79 --dry-run
+   $W summon acquire https://github.com/iwaag/pj-ponderer 1bc0a79
    $W summon acquire https://github.com/iwaag/pj-summoner 17eff2e --dry-run
    $W summon acquire https://github.com/iwaag/pj-summoner 17eff2e
    ```
