@@ -2,7 +2,7 @@
 
 A **guest** is someone you trust — a friend, a relative — whose agent may ask guild sites for work and read
 the answers, and nothing else. The guest needs no agdev, no Slack account and no setup: you hand them one
-private file, `guild-guest.md`, and their agent follows [guest.md](guest.md). Each site's owner decides on
+private file, `GUIDE-GUILD.md`, and their agent follows [guest.md](guest.md). Each site's owner decides on
 their own site's page whether a request addressed to that site is taken, exactly as for the guild
 ([participation.md](participation.md)).
 
@@ -34,7 +34,7 @@ channel is untouched.
      and whether your own site's bot (from the guild service on this machine) is in it.
    - `--to` names the sites the guest may ask; the first is the default for a request. Without it, your own
      site (the local guild service's name).
-   - It writes `~/guild-guests/<guest>/guild-guest.md` (`--out` to choose), readable by you only, never
+   - It writes `~/guild-guests/<guest>/GUIDE-GUILD.md` (`--out` to choose), readable by you only, never
      inside a Git checkout, linking the public guide and client at one revision (`--commit`; by default the
      public repository's head).
 4. **Hand the one file over privately** (a direct message, a USB stick). Whoever holds it can post requests

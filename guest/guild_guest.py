@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Guild guest client (pj-agguild, guide/guest.md): ask a guild site for work and read the answers.
 
-    python3 guild_guest.py <guild-guest.md> request  (--text "…" | --text-file <file|->) [--zip <file.zip>]
+    python3 guild_guest.py <GUIDE-GUILD.md> request  (--text "…" | --text-file <file|->) [--zip <file.zip>]
                                                      [--to <site>] [--ref <ref> [--file-id <F…>]]
-    python3 guild_guest.py <guild-guest.md> history  [--limit <n>] [--cursor <cursor>]
-    python3 guild_guest.py <guild-guest.md> thread   <reference>
-    python3 guild_guest.py <guild-guest.md> download <reference> [--dir <folder>]
+    python3 guild_guest.py <GUIDE-GUILD.md> history  [--limit <n>] [--cursor <cursor>]
+    python3 guild_guest.py <GUIDE-GUILD.md> thread   <reference>
+    python3 guild_guest.py <GUIDE-GUILD.md> download <reference> [--dir <folder>]
 
-<guild-guest.md> is the private file the site's administrator gave you. Everything is read from it; nothing is
+<GUIDE-GUILD.md> is the private file the site's administrator gave you. Everything is read from it; nothing is
 stored anywhere else, and its token is never printed. Output is one JSON object; "ok": false carries "error".
 A <reference> is the "reference" a request returned (the request's Slack timestamp, a string such as
 "1797054092.084269"); `history` lists them again.
@@ -484,7 +484,7 @@ def op_download(cfg, args):
 
 def main():
     ap = argparse.ArgumentParser(description="Guild guest client: request work, list requests, read a thread, download results.")
-    ap.add_argument("file", help="the private guild-guest.md")
+    ap.add_argument("file", help="the private GUIDE-GUILD.md")
     sub = ap.add_subparsers(dest="op", required=True)
     p = sub.add_parser("request", help="post a request, optionally with one ZIP")
     p.add_argument("--text")

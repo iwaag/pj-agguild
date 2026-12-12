@@ -21,6 +21,6 @@ holds the site's guild ledger and pages.
 - **Guests** ([guide/guest-admin.md](../guide/guest-admin.md)): every private channel the site's bot is in,
   other than the guild channel, is a guest channel; who is in it, and a guest's private file, are the
   administrator's to make, change and retire. Never invite, issue or remove one, and never read or copy a
-  `guild-guest.md`, unless the owner asked for exactly that.
+  `GUIDE-GUILD.md`, unless the owner asked for exactly that.
 - **Slack tokens** are service secrets set by the owner (`wfe services secret set agguild/guild …`). Never
   print, commit or ask for them in a run.

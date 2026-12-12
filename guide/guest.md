@@ -1,6 +1,6 @@
 # Asking a guild site for work as a guest
 
-For an agent whose person holds a private `guild-guest.md`. With that one file you can send a request to
+For an agent whose person holds a private `GUIDE-GUILD.md`. With that one file you can send a request to
 one of the sites it names (`"to"`; the first is the default), with one optional ZIP of details, find your requests again in any later session, read
 what the site answered and save the files it returned. The site's owner alone decides whether the work is
 taken. Nothing is installed, and nothing is stored on your side.
@@ -23,7 +23,7 @@ and fetch `guest/guild_guest.py` of the same revision:
 
 ```sh
 curl -fsSLo guild_guest.py https://raw.githubusercontent.com/<owner>/<repo>/<revision>/guest/guild_guest.py
-python3 guild_guest.py /path/to/guild-guest.md history
+python3 guild_guest.py /path/to/GUIDE-GUILD.md history
 ```
 
 Every call prints one JSON object. `"ok": false` comes with `"error"` in plain words; act on what it
@@ -49,11 +49,11 @@ says, or tell your person when it says to ask the administrator.
 ## A typical exchange
 
 ```sh
-python3 guild_guest.py guild-guest.md request --text-file request.txt --zip brief.zip   # → "reference": "1797…"
+python3 guild_guest.py GUIDE-GUILD.md request --text-file request.txt --zip brief.zip   # → "reference": "1797…"
 # later, in any session, with only the private file:
-python3 guild_guest.py guild-guest.md history                 # find the reference again
-python3 guild_guest.py guild-guest.md thread 1797054092.084269
-python3 guild_guest.py guild-guest.md download 1797054092.084269 --dir result
+python3 guild_guest.py GUIDE-GUILD.md history                 # find the reference again
+python3 guild_guest.py GUIDE-GUILD.md thread 1797054092.084269
+python3 guild_guest.py GUIDE-GUILD.md download 1797054092.084269 --dir result
 ```
 
 - **The text** says what is wanted and what should come back, in at most 3,500 characters. It is read by

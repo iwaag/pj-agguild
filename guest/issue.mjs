@@ -4,10 +4,10 @@
 //                        [--service <guild service URL>] [--force] [--preview]
 // The guest bot's token is read from protected input (a hidden prompt, or standard input when piped); it is never
 // an argument and never printed. The tool checks the token's bot identity, workspace, scopes and that it can read
-// the private channel's history, and writes guild-guest.md outside any Git checkout, readable by you only. No site
+// the private channel's history, and writes GUIDE-GUILD.md outside any Git checkout, readable by you only. No site
 // registers anything: inviting a site's bot to the guest's private channel is what lets the guest ask that site.
 //   --to       the sites the guest may ask, the first being the default (default: the local guild service's site)
-//   --out      default ~/guild-guests/<guest>/guild-guest.md
+//   --out      default ~/guild-guests/<guest>/GUIDE-GUILD.md
 //   --commit   the public revision whose guide and client the file links (default: the public repository's head)
 //   --preview  do not require that revision's guide and client to be public yet (a trial before publication)
 import { readFileSync, writeFileSync, mkdirSync, existsSync, chmodSync } from 'node:fs'
@@ -87,14 +87,14 @@ for (const p of ['guide/guest.md', 'guest/guild_guest.py']) {
 }
 
 // 5. The private file, outside any checkout.
-const out = resolve(opt('out') ?? join(homedir(), 'guild-guests', guest, 'guild-guest.md'))
+const out = resolve(opt('out') ?? join(homedir(), 'guild-guests', guest, 'GUIDE-GUILD.md'))
 for (let d = dirname(out); ; d = dirname(d)) {
   if (existsSync(join(d, '.git'))) die(`${out} is inside the Git checkout ${d}: the private file must stay outside every repository`)
   if (d === dirname(d)) break
 }
 if (existsSync(out) && !flag('force')) die(`${out} exists: --force replaces it (after a token replacement)`)
 const here = dirname(new URL(import.meta.url).pathname)
-const text = readFileSync(join(here, 'guild-guest.template.md'), 'utf8')
+const text = readFileSync(join(here, 'GUIDE-GUILD.template.md'), 'utf8')
   .replace('https://github.com/iwaag/pj-agguild', REPO).replace('<release-commit>', commit).replace('<guest>', guest).replace('<workspace-id>', me.team_id)
   .replace('<private-channel-id>', channel).replace('["<site>"]', JSON.stringify(to)).replace('<guest-bot-token>', token)
 if (/<[a-z-]+>/.test(redact(text).replace('<bot_token>', ''))) die('the template has a placeholder this tool does not know')
