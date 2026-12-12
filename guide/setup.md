@@ -11,7 +11,7 @@ to any other site.
 
 | What | Repository | Revision |
 | --- | --- | --- |
-| agdev core and installer | https://github.com/iwaag/agdev | `e95489b` |
+| agdev core and installer | https://github.com/iwaag/agdev | `460e423` |
 | summoner (the installer's bootstrap pin; it has `create`, which the guild intake uses for a new project) | https://github.com/iwaag/pj-summoner | `17eff2e` |
 | public catalog (projects, pins and the fragment `confirm`) | https://github.com/iwaag/mycatalog | `b95b530` |
 | conversation page with notices (お知らせ) | https://github.com/iwaag/pj-aghangout | `430ab56` |
@@ -34,7 +34,7 @@ the channel or tell the person who invited you.
 
 ## 1. Install agdev from GitHub
 
-Follow [the core's install guide](https://github.com/iwaag/agdev/blob/e95489b/docs/install.md#from-github-on-a-new-linux-host)
+Follow [the core's install guide](https://github.com/iwaag/agdev/blob/460e423/docs/install.md#from-github-on-a-new-linux-host)
 up to and including `bootstrap-projects`. That covers host preparation, `instance.toml`, the `agdevctl`
 steps, the model login as the core account, and the summoner's arrival.
 
