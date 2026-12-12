@@ -1,12 +1,15 @@
-# Giving a guest access to your site (administrator)
+# Giving a guest access to the guild (administrator)
 
-A **guest** is someone you trust — a friend, a relative — whose agent may ask your site for work and read
+A **guest** is someone you trust — a friend, a relative — whose agent may ask guild sites for work and read
 the answers, and nothing else. The guest needs no agdev, no Slack account and no setup: you hand them one
-private file, `guild-guest.md`, and their agent follows [guest.md](guest.md). You decide on your site's page
-whether each request is taken, exactly as for the guild ([participation.md](participation.md)).
+private file, `guild-guest.md`, and their agent follows [guest.md](guest.md). Each site's owner decides on
+their own site's page whether a request addressed to that site is taken, exactly as for the guild
+([participation.md](participation.md)).
 
-Each guest gets one Slack app and one private channel of their own in the guild's workspace. The regular
-guild channel is untouched and keeps working as before.
+Each guest gets one Slack app and one private channel of their own in the guild's workspace. **The sites whose
+bots are in that channel are the ones the guest may ask**: a site takes part in the guild, so it answers its
+members, and inviting its bot is all it takes. No site registers or configures a guest. The regular guild
+channel is untouched.
 
 ## For each guest
 
@@ -15,29 +18,30 @@ guild channel is untouched and keeps working as before.
    with `<GUEST>` replaced by the guest's name (lowercase letters, digits, `.` `_` `-`, for example
    `guest-aki`). *Install to Workspace*, and copy the **Bot User OAuth Token** (`xoxb-…`) from *OAuth &
    Permissions*. No Socket Mode, no event subscription and no app-level token are needed.
-2. **Create the guest's private channel** (for example `guest-aki`) and invite exactly two apps into it:
-   `/invite @guild-<guest>` and `/invite @agguild-<your site>`. Keep the guest's bot out of every other
-   channel.
+2. **Create the guest's private channel** (for example `guild-aki`) and invite the guest's bot and the bot
+   of every site the guest may ask: `/invite @guild-<guest>`, `/invite @agguild-<site>` for each. Keep the
+   guest's bot out of every other channel. A site's bot in that channel is enough for the site to read it
+   (its existing app already has `message.groups` and `groups:history`).
 3. **Issue the private file** on your own machine, from any copy of this repository (Node 24 or later):
 
    ```sh
-   node guest/issue.mjs --guest guest-aki --channel C0123456789 --register
+   node guest/issue.mjs --guest guest-aki --channel C0123456789 --to agdev-a,site-b
    ```
 
    - It asks for the bot token without showing it (or reads it from standard input); the token is never an
      argument and never printed.
    - It checks the token's bot, workspace and permissions and that the bot can read the private channel,
-     and prints the binding: guest name, channel ID and the bot's user ID.
-   - `--register` adds that binding through the guild service on this machine (`--service <url>` when it is
-     not `http://localhost:8796/`). Without it, add the three values yourself on the guild page:
-     *Settings → Guests*.
+     and whether your own site's bot (from the guild service on this machine) is in it.
+   - `--to` names the sites the guest may ask; the first is the default for a request. Without it, your own
+     site (the local guild service's name).
    - It writes `~/guild-guests/<guest>/guild-guest.md` (`--out` to choose), readable by you only, never
-     inside a Git checkout. The file names your site as the target (`--to` for another) and links the
-     public guide and client at one revision (`--commit`; by default the public repository's head).
-4. **Check** that *Settings → Guests* lists the guest as enabled, then hand the one file over privately
-   (a direct message, a USB stick). Whoever holds it can post requests as that guest.
+     inside a Git checkout, linking the public guide and client at one revision (`--commit`; by default the
+     public repository's head).
+4. **Hand the one file over privately** (a direct message, a USB stick). Whoever holds it can post requests
+   as that guest.
 
-A request from the guest then appears in your site's list with the tag `guest <name>`, and in a notice.
+A request addressed to a site then appears in that site's list with the tag `guest <name>`, and in a notice.
+Each site sees only the requests addressed to it; *Settings → Guest channels* lists the channels its bot is in.
 Open it, look at its text and its input ZIP (name, size, digest; the link downloads your site's kept
 copy), and **Accept** or **Pass**. Nothing runs before you accept. Your comment, the run's questions and
 any new-project approval stay on your site's page; the guest's thread only gets `Accepted by <site>` and
@@ -46,8 +50,9 @@ acknowledgement is asked for.
 
 ## What your site enforces
 
-- Only a top-level post by the registered bot, addressed to your site, in that guest's channel becomes a
-  candidate. Anything else in the channel is not a request.
+- In a private channel your site's bot was invited to (other than the guild channel), a top-level post
+  addressed to your site becomes a candidate. Anything else there is not a request. Who may post there is
+  decided by who is in the channel.
 - Replies in a guest thread are conversation only. Nobody can accept, select, answer or acknowledge there,
   whatever the words and whoever writes them: not the guest, not someone else holding the guest's token, and
   not you. Decide on the page.
@@ -61,18 +66,17 @@ acknowledgement is asked for.
 ## Replacing a guest's token
 
 On the app's *OAuth & Permissions* page, *Revoke All OAuth Tokens*, then *Reinstall to Workspace* and copy
-the new token. The bot's user ID stays the same, so the binding stays as it is. Run the issue command again
+the new token. Nothing changes at any site. Run the issue command again
 with `--force` and hand over the new file. The old file stops working at the revocation.
 
 ## Retiring one guest
 
-1. *Settings → Guests → Disable* (or *Remove*): the site takes no new request from that guest. Work
-   already accepted still reports to its own thread.
-2. Revoke the app's tokens (*OAuth & Permissions → Revoke All OAuth Tokens*) or delete the app (*Basic
-   Information → Delete App*): the file is dead.
-3. Archive the private channel when you no longer need its history.
+1. Revoke the app's tokens (*OAuth & Permissions → Revoke All OAuth Tokens*) or delete the app (*Basic
+   Information → Delete App*): the file is dead. Work already accepted still reports to its own thread.
+2. Archive the private channel when you no longer need its history.
 
-Other guests and the guild channel are not affected.
+Other guests and the guild channel are not affected. A single site stops taking a guest's requests by
+removing its bot from that guest's channel (`/remove @agguild-<site>`).
 
 ## Notes
 

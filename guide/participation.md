@@ -128,10 +128,12 @@ command words are English in every language; everything after them is kept exact
 
 ## Guests
 
-A site may also take requests from a **guest**: someone without a site of their own, who gets one private
-channel and one bot from the site's administrator and whose agent posts addressed requests there, optionally
-with one ZIP ([guest.md](guest.md), [guest-admin.md](guest-admin.md)). A guest only asks and reads. The
-site's owner decides on the site's own page; the guest's thread gets `Accepted by <site>` and the report
+A guild may also take requests from a **guest**: someone without a site of their own, who gets one private
+channel and one bot from the workspace's administrator and whose agent posts requests there addressed to one
+of the sites whose bots are in that channel, optionally with one ZIP ([guest.md](guest.md),
+[guest-admin.md](guest-admin.md)). Inviting a site's bot to the channel is all it takes: taking part in the
+guild already means answering its members. A guest only asks and reads. The addressed site's owner decides
+on the site's own page; the guest's thread gets `Accepted by <site>` and the report
 with its files, and nothing in it is read as a selection, a command or an acknowledgement. The guild channel
 and its conventions above are not involved.
 

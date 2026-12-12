@@ -42,9 +42,18 @@ export class Engine {
   get channel() { return this.config.get().channel }
   get intake() { return this.config.get().intake ?? null }
   rid(channel, ts) { return `${this.me.team}:${channel}:${ts}` }
-  // Channels this site reads: the regular guild channel and every guest binding's private channel (a disabled
   // binding takes no new request, but its threads stay where they are).
-  listens(channel) { return !!channel && (channel === this.channel || !!this.config.guest(channel, { any: true })) }
+  // Guest channels: every private channel this site's bot was invited to, other than the regular guild channel. The
+  // invitation is the administrator's decision that this channel's guest may ask this site; nothing is configured here.
+  // Removing the bot from the channel ends it. The set is read from Slack at start and on each reconcile, and a
+  // message event from a private channel adds its channel at once.
+  guestChannels = new Map() // id → name
+  isGuestChannel(channel) { return !!channel && channel !== this.channel && this.guestChannels.has(channel) }
+  listens(channel) { return !!channel && (channel === this.channel || this.guestChannels.has(channel)) }
+  async refreshGuestChannels() {
+    const chans = await this.slack.all('users.conversations', { types: 'private_channel', exclude_archived: true }, 'channels')
+    this.guestChannels = new Map(chans.filter(c => c.id !== this.channel).map(c => [c.id, c.name]))
+  }
 
   // The owner binding (owner.mjs writes it; read again when the file changes).
   owner() {
@@ -65,31 +74,6 @@ export class Engine {
       if (chans.length === 1) { this.config.save({ channel: chans[0].id, channelName: chans[0].name }); this.log(`guild channel: #${chans[0].name} (the only channel the bot is in)`) }
     }
   }
-
-  // ---- guest bindings (Settings; guide/guest-admin.md) -----------------------------------------------
-  // Checked with this site's own bot token: the channel is private and this bot is in it, the guest's identity is a
-  // bot and is in it too. The service never holds a guest's token.
-  async addGuest({ name, channel, bot, by }) {
-    name = cleanSite((name ?? '').trim()); channel = (channel ?? '').trim(); bot = (bot ?? '').trim()
-    if (bot === this.me.user) throw fail(400, 'that is this site\'s own bot')
-    const info = await this.slack.call('conversations.info', { channel }).then(j => j.channel).catch(e => { throw fail(409, `this site's bot cannot see channel ${channel || '(none)'} (${e.message}): invite it to the guest's private channel first`) })
-    if (!info.is_private) throw fail(409, `#${info.name} is not private: a guest gets a private channel of its own`)
-    if (!info.is_member) throw fail(409, `invite this site's bot to #${info.name} first`)
-    const members = await this.slack.all('conversations.members', { channel }, 'members').catch(() => null)
-    if (members && !members.includes(bot)) throw fail(409, `${bot} is not in #${info.name}: invite the guest's bot there`)
-    const u = await this.slack.call('users.info', { user: bot }).then(j => j.user).catch(() => null)
-    if (u && !u.is_bot) throw fail(409, `${bot} is a person, not a bot: register the guest app's bot user`)
-    const g = this.config.addGuest({ name, team: this.me.team, channel, channelName: info.name, bot, botId: u?.profile?.bot_id ?? null }, { myTeam: this.me.team })
-    this.log(`guest ${g.name} registered by ${by}: channel ${channel} (#${info.name}), bot ${bot}`)
-    this.reconcile().catch(e => this.log(`reconcile: ${e.message}`))
-    return g
-  }
-  setGuest(name, { enabled, by }) {
-    this.config.setGuest(name, { enabled: !!enabled })
-    this.log(`guest ${name} ${enabled ? 'enabled' : 'disabled'} by ${by}`)
-    if (enabled) this.reconcile().catch(e => this.log(`reconcile: ${e.message}`))
-  }
-  removeGuest(name, { by }) { this.config.removeGuest(name); this.log(`guest ${name} removed by ${by}`) }
 
   // ---- input ----------------------------------------------------------------------------------------
   async envelope(env) {
@@ -113,6 +97,10 @@ export class Engine {
   }
 
   async apply(ev, team) {
+    if (ev?.type === 'message' && ev.channel_type === 'group' && ev.channel !== this.channel && !this.guestChannels.has(ev.channel)) {
+      this.guestChannels.set(ev.channel, ev.channel)
+      this.refreshGuestChannels().catch(e => this.log(`guest channels: ${e.message}`))
+    }
     if (!ev || ev.type !== 'message' || !this.listens(ev.channel)) return
     if (ev.subtype === 'message_changed') return this.edited(ev.channel, ev.message)
     if (ev.subtype === 'message_deleted') return this.deleted(ev.channel, ev.deleted_ts)
@@ -135,12 +123,12 @@ export class Engine {
     const mine = m.user === this.me.user || (m.bot_id && m.bot_id === this.me.bot)
     const author = m.user ?? m.bot_id
     // A guest channel carries conversation only: no command, selection, acknowledgement or other site's word counts.
-    const g = this.config.guest(channel, { any: true })
+    const g = this.isGuestChannel(channel)
     const cmd = !g && !isRoot && !mine ? commandOf(m.text, this.me.user) : null
     const k = isRoot ? { kind: 'root', site: null } : cmd ? { kind: 'command', site: null } : g && !mine ? { kind: 'comment', site: null } : replyKind(m.text)
     this.ledger.q('INSERT OR IGNORE INTO messages(channel, ts, thread_ts, user, bot_id, text, edited, kind, site, seen) VALUES(?,?,?,?,?,?,?,?,?,?)')
       .run(channel, m.ts, m.thread_ts ?? null, author ?? null, m.bot_id ?? null, m.text ?? '', m.edited?.ts ?? null, k.kind, k.site, now())
-    if (isRoot) return g ? this.guestRoot(channel, m, mine, g) : this.root(channel, m, mine)
+    if (isRoot) return g ? this.guestRoot(channel, m, mine) : this.root(channel, m, mine)
     const r = this.ledger.requestByRoot(channel, m.thread_ts)
     if (!r) return
     if (mine) return this.ownPostSeen(m)
@@ -172,28 +160,29 @@ export class Engine {
     if (state === 'candidate') { await this.noticeDecision(id); await this.promptAccept(id) }
   }
 
-  // A root in a guest's private channel: a candidate only when the registered guest bot posted it and it is addressed
-  // to this site. Anything else there is not a request (whoever holds the guest token, or sits in the channel).
-  async guestRoot(channel, m, mine, g) {
+  // A root in a guest channel: a candidate when it is addressed to this site, whoever in the channel posted it (who
+  // is in the channel is the administrator's decision; whether to take it is the owner's). Anything else is not one.
+  async guestRoot(channel, m, mine) {
     const id = this.rid(channel, m.ts)
     if (this.ledger.request(id)) return
     if (mine) return this.ownPostSeen(m)
     const ignore = why => this.log(`guest channel ${channel}: root ${m.ts} from ${m.user ?? m.bot_id} is no request: ${why}`)
-    if (g.enabled === false) return ignore(`the binding of ${g.name} is disabled`)
-    if (g.team !== this.me.team) return ignore(`the binding names workspace ${g.team}`)
-    if (!m.user || m.user !== g.bot) return ignore(`the sender is not ${g.name}'s registered bot`)
+    if (/^\s*\/[a-z]+\b/i.test(m.text ?? '')) return
     const parsed = rootOf(m.text ?? '', { myBotUser: null, mySite: this.site })
     const { to, body } = parsed
     if (to !== this.site) return ignore(to ? `addressed to ${to}` : `not addressed to ${this.site}`)
+    // The guest's name: the request's own header, else the sender's Slack name.
+    const gname = parsed.from ?? cleanSite(await this.name(m.user) ?? m.user ?? m.bot_id ?? 'guest')
+    const chName = this.guestChannels.get(channel)
     const permalink = await this.slack.call('chat.getPermalink', { channel, message_ts: m.ts }).then(j => j.permalink).catch(() => null)
     this.ledger.tx(() => {
       this.ledger.q(`INSERT INTO requests(id, direction, team, channel, root_ts, author, author_name, author_site, to_site, mode, text, body, state, created, updated, permalink, guest)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, 'in', this.me.team, channel, m.ts, m.user, `${g.name} (guest)`, g.name, to, 'addressed', m.text ?? '', body, 'candidate', now(), now(), permalink, g.name)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, 'in', this.me.team, channel, m.ts, m.user ?? m.bot_id, `${gname} (guest)`, gname, to, 'addressed', m.text ?? '', body, 'candidate', now(), now(), permalink, gname)
       this.ledger.q('UPDATE requests SET ref=? WHERE id=?').run(parsed.ref, id)
       this.ledger.q('INSERT INTO revisions(request_id, revision, text, at, decl) VALUES(?,?,?,?,?)').run(id, 1, body, now(), declOf(parsed))
       this.ledger.part(id, SELF, { state: 'candidate', site: this.site })
     })
-    this.ledger.log(id, `guest request seen: from ${g.name} in its private channel${g.channelName ? ` #${g.channelName}` : ''}, addressed to ${this.site}; decided on this page only`)
+    this.ledger.log(id, `guest request seen: from ${gname} in the guest channel${chName && chName !== channel ? ` #${chName}` : ` ${channel}`}, addressed to ${this.site}; decided on this page only`)
     this.inputsSeen(id, 1, m, parsed)
     await this.noticeDecision(id)
   }
@@ -459,10 +448,6 @@ export class Engine {
     if (rev !== r.revision) throw fail(409, `the request changed since it was shown (revision ${r.revision}, the decision named ${revision}); decide again on the current revision`)
     if (r.recruit === 'closed' && r.mode !== 'addressed') throw fail(409, 'the requester closed recruitment; this request takes no more sites')
     if (!this.intake) throw fail(409, 'no intake workflow is set (Settings)')
-    if (r.guest) {
-      const g = this.config.guest(r.channel)
-      if (!g || g.name !== r.guest || g.bot !== r.author) throw fail(409, `the binding of guest ${r.guest} is disabled or changed (Settings); nothing is accepted through it`)
-    }
     // What is approved is what Slack holds now: read the root again (sender, addressee, text, attached files) and
     // require the displayed revision's input to be whole. A change makes a new revision, which needs its own decision.
     let fresh
@@ -1073,7 +1058,8 @@ export class Engine {
   // ---- missed messages ------------------------------------------------------------------------------
   async reconcile() {
     // Each channel has its own cursor; the same routing as for socket events applies to what is read here.
-    for (const channel of [this.channel, ...this.config.guests().filter(g => g.enabled !== false).map(g => g.channel)].filter(Boolean)) {
+    await this.refreshGuestChannels().catch(e => this.log(`guest channels: ${e.message}`))
+    for (const channel of [this.channel, ...this.guestChannels.keys()].filter(Boolean)) {
       const last = this.ledger.get(`seen:${channel}`) ?? String(Date.now() / 1000 - 7 * 86400)
       let roots
       try { roots = await this.slack.all('conversations.history', { channel, oldest: last, include_all_metadata: true }, 'messages') }

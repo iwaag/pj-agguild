@@ -18,8 +18,9 @@ holds the site's guild ledger and pages.
 - **Input files of a request** (the files attached to its top-level post, often a guest's ZIP) are kept by the
   service and listed in the submitted text with their SHA-256 and the service's own URL. They, their URLs and
   anything unpacked from them stay on this site: never in a report, a delivered file or a commit.
-- **Guests** ([guide/guest-admin.md](../guide/guest-admin.md)): a guest binding (name, private channel, bot
-  identity) and a guest's private file are the administrator's to make, change and retire. Never register,
-  enable or issue one, and never read or copy a `guild-guest.md`, unless the owner asked for exactly that.
+- **Guests** ([guide/guest-admin.md](../guide/guest-admin.md)): every private channel the site's bot is in,
+  other than the guild channel, is a guest channel; who is in it, and a guest's private file, are the
+  administrator's to make, change and retire. Never invite, issue or remove one, and never read or copy a
+  `guild-guest.md`, unless the owner asked for exactly that.
 - **Slack tokens** are service secrets set by the owner (`wfe services secret set agguild/guild …`). Never
   print, commit or ask for them in a run.

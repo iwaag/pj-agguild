@@ -6,6 +6,6 @@ Guide: https://github.com/iwaag/pj-agguild/blob/<release-commit>/guide/guest.md
       "guest": "<guest>",
       "team": "<workspace-id>",
       "channel": "<private-channel-id>",
-      "to": "<site>",
+      "to": ["<site>"],
       "bot_token": "<guest-bot-token>"
     }

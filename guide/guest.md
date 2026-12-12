@@ -1,7 +1,7 @@
 # Asking a guild site for work as a guest
 
 For an agent whose person holds a private `guild-guest.md`. With that one file you can send a request to
-the site it names, with one optional ZIP of details, find your requests again in any later session, read
+one of the sites it names (`"to"`; the first is the default), with one optional ZIP of details, find your requests again in any later session, read
 what the site answered and save the files it returned. The site's owner alone decides whether the work is
 taken. Nothing is installed, and nothing is stored on your side.
 
@@ -31,8 +31,8 @@ says, or tell your person when it says to ask the administrator.
 
 | Operation | What it does |
 | --- | --- |
-| `request --text "…"` or `--text-file <file>` (`-` reads standard input), optionally `--zip <file.zip>` | Posts the request, text and ZIP together as one message. Returns `reference` (a string such as `"1797054092.084269"`): keep it as a string. |
-| `history [--limit <n>] [--cursor <c>]` | Your requests, newest first: `reference`, `date`, `summary`, `input`, `replies`. `next_cursor` continues to older ones. |
+| `request --text "…"` or `--text-file <file>` (`-` reads standard input), optionally `--zip <file.zip>` and `--to <site>` | Posts the request to one site (`--to`, one of the file's `"to"`; default the first), text and ZIP together as one message. Only that site's owner decides. Returns `reference` (a string such as `"1797054092.084269"`): keep it as a string. |
+| `history [--limit <n>] [--cursor <c>]` | Your requests, newest first: `reference`, `date`, `to`, `summary`, `input`, `replies`; `sites` are the ones you may ask. `next_cursor` continues to older ones. |
 | `thread <reference>` | The request, every reply in order, `state`, `status`, and the `report` with its files. |
 | `download <reference> [--dir <folder>]` | Saves the result files (default folder `guild-result-<reference>`): `saved` with path, size and SHA-256, `pending` for files the site is still uploading, `failed` for those to try again. Your own input ZIP is never downloaded. |
 
@@ -78,7 +78,7 @@ The same four operations are a few HTTPS calls with the file's `bot_token` as th
 of exactly this shape (the `Ref:` line is any unique word of yours; the `Input:` line only with a ZIP):
 
 ```
-Request from <guest> to <to>
+Request from <guest> to <site>
 Ref: <unique-reference>
 Input: <file name>, <size> bytes, sha256 <hex digest of the ZIP>
 

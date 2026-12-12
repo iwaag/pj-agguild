@@ -208,12 +208,12 @@ curl -s -X POST http://localhost:8082/wfe/api/submissions -H 'content-type: appl
 
 ## 7. Guests (optional)
 
-Someone you trust who has no agdev site can ask your site for work from one private file: their agent posts
+Someone you trust who has no agdev site can ask guild sites for work from one private file: their agent posts
 a request, optionally with a ZIP, in a private channel of their own, and reads the result there. You still
-decide every request on your site's page. [guest-admin.md](guest-admin.md) is the administrator's side (one
-Slack app and one private channel per guest, the issuing tool, retiring a guest); [guest.md](guest.md) is
-what the guest's agent reads. Nothing changes for the guild channel, and no guest exists until you register
-one under *Settings → Guests*.
+decide every request addressed to your site on your site's page. [guest-admin.md](guest-admin.md) is the
+administrator's side (one Slack app and one private channel per guest, the issuing tool, retiring a guest); [guest.md](guest.md) is
+what the guest's agent reads. Nothing changes for the guild channel. Your site takes a guest's requests once
+its bot is invited to that guest's private channel; there is nothing to set up on the site.
 
 ## How the guild works
 
@@ -228,8 +228,8 @@ requests and pending posts are kept: the service upgrades them on start.
 
 A site already on a later revision (agguild `9fa817d` or newer) needs only step 1 to reach this one: agguild
 and ponderer together, because the new guild service lists a request's approved input files in the text it
-submits and the new intake reads them. Its Slack app needs no change, and no guest exists until one is
-registered (step 7).
+submits and the new intake reads them. Its Slack app needs no change, and a guest reaches it only when its bot is
+invited to a guest's channel (step 7).
 
 1. **Projects.** Bring agguild, ponderer and summoner to the revisions above (summoner's `create` lets the intake
    make a new project you approve; without it the intake still answers and asks your site's workflows). Each moves your site's copy forward

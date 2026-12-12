@@ -43,7 +43,7 @@ export function serve({ port, engine, ledger, config, core, log, status, dataDir
   // Where a request came from: a guest's private channel or the regular guild channel.
   const sourceOf = r => {
     const c = config.get()
-    if (r.guest) { const g = config.guests().find(x => x.channel === r.channel); return `guest ${r.guest} · private channel ${g?.channelName ? `#${g.channelName}` : r.channel}${g ? (g.enabled === false ? ' (binding disabled)' : '') : ' (binding removed)'}` }
+    if (r.guest) { const n = engine.guestChannels.get(r.channel); return `guest ${r.guest} · guest channel ${n && n !== r.channel ? `#${n}` : r.channel}${engine.guestChannels.has(r.channel) ? '' : ' (this site\'s bot is no longer in it)'}` }
     return `guild channel ${r.channel === c.channel && c.channelName ? `#${c.channelName}` : r.channel}`
   }
 
@@ -55,7 +55,7 @@ export function serve({ port, engine, ledger, config, core, log, status, dataDir
     const undelivered = ledger.undelivered()
     const c = config.get(), s = status()
     return page('Guild requests', `<h1>Guild requests · ${esc(c.site ?? '(site name not set)')}</h1>
-      <div class="mut">Slack: ${esc(s.socket)}${s.detail ? ` (${esc(s.detail)})` : ''} · channel ${c.channelName ? `#${esc(c.channelName)}` : esc(c.channel ?? 'not set')} · ${config.guests().length ? `guests ${config.guests().map(g => `${esc(g.name)}${g.enabled === false ? ' (disabled)' : ''}`).join(', ')} · ` : ''}workspace ${esc(engine.me.teamName ?? '?')} · owner in Slack: ${engine.owner() ? esc(engine.owner().user) : 'not registered'}${!c.site || !c.channel || !c.intake ? ' · <a href="/settings">finish the settings</a>' : ''}</div>
+      <div class="mut">Slack: ${esc(s.socket)}${s.detail ? ` (${esc(s.detail)})` : ''} · channel ${c.channelName ? `#${esc(c.channelName)}` : esc(c.channel ?? 'not set')} · ${engine.guestChannels.size ? `guest channels ${[...engine.guestChannels.values()].map(n => `#${esc(n)}`).join(', ')} · ` : ''}workspace ${esc(engine.me.teamName ?? '?')} · owner in Slack: ${engine.owner() ? esc(engine.owner().user) : 'not registered'}${!c.site || !c.channel || !c.intake ? ' · <a href="/settings">finish the settings</a>' : ''}</div>
       ${undelivered.length ? `<h2>Posts not yet confirmed in Slack</h2>${undelivered.map(p => `<div class="card"><b>${esc(p.kind)}</b> · ${esc(p.state)} · tried ${p.attempts}× · <span class="mut">${esc(p.error ?? '')}</span><pre>${esc(short(p.text, 300))}</pre>${filesOfPost(p)}</div>`).join('')}<div class="mut">Each is checked against the channel before it is sent again.</div>` : ''}
       <h2>Post a request</h2>
       <form class="card" method="post" action="/api/requests"><textarea name="text" rows="4" placeholder="What you ask the guild, in plain words"></textarea>
@@ -218,10 +218,8 @@ export function serve({ port, engine, ledger, config, core, log, status, dataDir
         <label style="display:block;margin-top:.6rem">Intake agent <span class="mut">(the workflow an accepted request is submitted to; it also needs the <code>agguild</code> submitter in submitters.json)</span>
           <select name="intake">${all.map(w => `<option value="${esc(w.id)}"${w.id === c.intake ? ' selected' : ''}>${esc(w.id)} — ${esc(short(w.when || w.intent, 80))}</option>`).join('')}</select></label>
         <div class="row" style="margin-top:.6rem"><button class="primary">Save</button></div></form>
-      <h2>Guests</h2><div class="card"><div class="mut">A guest can only ask this site for work and read the answers, through one private channel and one Slack bot of their own (guide/guest-admin.md). Requests from the registered bot, addressed to ${esc(c.site ?? 'this site')}, appear in the list; they are decided here, never in Slack. This service holds no guest token.</div>
-        ${config.guests().length ? `<table><tr><th>Guest</th><th>Private channel</th><th>Bot</th><th></th><th></th></tr>${config.guests().map(g => `<tr><td><b>${esc(g.name)}</b></td><td>${g.channelName ? `#${esc(g.channelName)} ` : ''}<span class="mut">${esc(g.channel)}</span></td><td>${esc(g.bot)}</td><td>${g.enabled === false ? '<span class="err">disabled</span>: takes no new request' : '<span class="ok">enabled</span>'}</td>
-          <td class="row"><form method="post" action="/settings/guests/${enc(g.name)}/${g.enabled === false ? 'enable' : 'disable'}"><button>${g.enabled === false ? 'Enable' : 'Disable'}</button></form><form method="post" action="/settings/guests/${enc(g.name)}/remove"><button>Remove</button></form></td></tr>`).join('')}</table>` : '<div class="mut" style="margin-top:.4rem">No guest is registered.</div>'}
-        <form method="post" action="/settings/guests" class="row" style="margin-top:.6rem"><input name="name" placeholder="guest name, e.g. guest-aki" style="max-width:14rem" required><input name="channel" placeholder="private channel ID (C…)" style="max-width:14rem" required><input name="bot" placeholder="guest bot user ID (U…)" style="max-width:14rem" required><button class="primary">Register guest</button></form></div>
+      <h2>Guest channels</h2><div class="card"><div class="mut">Every private channel this site's bot was invited to, other than the guild channel, is a guest channel: whoever the workspace's administrator put there may ask ${esc(c.site ?? 'this site')} for work with a request addressed to it, and can only ask and read (guide/guest-admin.md). You decide each request here. To stop taking requests from a channel, remove this site's bot from it in Slack.</div>
+        ${engine.guestChannels.size ? `<ul>${[...engine.guestChannels].map(([id, name]) => `<li>#${esc(name)} <span class="mut">${esc(id)}</span></li>`).join('')}</ul>` : '<div class="mut" style="margin-top:.4rem">This site\'s bot is in no private channel besides the guild channel.</div>'}</div>
       <h2>Owner in Slack</h2><div class="card">${ob ? `Slack member <b>${esc(ob.user)}</b> in workspace <b>${esc(ob.team)}</b> acts for <b>${esc(ob.person)}</b> (since ${when(ob.since)}). Commands they post to <code>@${esc(engine.me.name ?? 'this bot')}</code> in a request's thread count; earlier messages never do.` : 'No owner is registered: requests are decided on this page only.'}
         <div class="mut" style="margin-top:.4rem">Set, replace or remove it on this host only: <code>node service/owner.mjs set --team ${esc(engine.me.team ?? 'T…')} --user U… [--person …]</code> · <code>node service/owner.mjs remove</code> (run in the service's checkout; guide/setup.md).</div></div>`)
   }
@@ -240,7 +238,7 @@ export function serve({ port, engine, ledger, config, core, log, status, dataDir
         if (p === '/') return html(res, 200, list())
         if (p === '/settings') return html(res, 200, await settings())
         if (p === '/api/requests') return json(res, 200, { site: config.get().site, requests: ledger.requests(), undelivered: ledger.undelivered() })
-        if (p === '/api/guests') return json(res, 200, { guests: config.guests() })
+        if (p === '/api/guests') return json(res, 200, { channels: [...engine.guestChannels].map(([id, name]) => ({ id, name })) })
         let m
         if ((m = /^\/api\/requests\/([^/]+)$/.exec(p))) {
           const id = decodeURIComponent(m[1]); const r = ledger.request(id)
@@ -269,13 +267,6 @@ export function serve({ port, engine, ledger, config, core, log, status, dataDir
         log(`settings saved by ${by}: site ${config.get().site}, channel ${config.get().channel}, intake ${config.get().intake}`)
         engine.reconcile().catch(e => log(`reconcile: ${e.message}`))
         return back('/settings')
-      }
-      if (p === '/settings/guests') { const g = await engine.addGuest({ name: f.name, channel: f.channel, bot: f.bot, by }); return back('/settings', { guest: g }) }
-      let gm
-      if ((gm = /^\/settings\/guests\/([^/]+)\/(enable|disable|remove)$/.exec(p))) {
-        const name = decodeURIComponent(gm[1])
-        if (gm[2] === 'remove') engine.removeGuest(name, { by }); else engine.setGuest(name, { enabled: gm[2] === 'enable', by })
-        return back('/settings', { guests: config.guests() })
       }
       if (p === '/api/requests') { const r = await engine.postRequest({ text: f.text, to: f.mode === 'addressed' || (!f.mode && f.to) ? f.to : null, mode: f.mode, by }); return back('/', { post: r }) }
       let m

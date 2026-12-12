@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 // Issue one guest's private file (guide/guest-admin.md). Run by the site's administrator on their own machine.
-//   node guest/issue.mjs --guest <name> --channel <C…> [--to <site>] [--out <file>] [--commit <sha>]
-//                        [--service <guild service URL>] [--register] [--force] [--preview]
+//   node guest/issue.mjs --guest <name> --channel <C…> [--to <site>[,<site>…]] [--out <file>] [--commit <sha>]
+//                        [--service <guild service URL>] [--force] [--preview]
 // The guest bot's token is read from protected input (a hidden prompt, or standard input when piped); it is never
 // an argument and never printed. The tool checks the token's bot identity, workspace, scopes and that it can read
-// the private channel's history, shows the binding to register on the site (Settings → Guests; --register does it
-// through the local guild service), and writes guild-guest.md outside any Git checkout, readable by you only.
-//   --to       the site the guest addresses (default: the local guild service's site name)
+// the private channel's history, and writes guild-guest.md outside any Git checkout, readable by you only. No site
+// registers anything: inviting a site's bot to the guest's private channel is what lets the guest ask that site.
+//   --to       the sites the guest may ask, the first being the default (default: the local guild service's site)
 //   --out      default ~/guild-guests/<guest>/guild-guest.md
 //   --commit   the public revision whose guide and client the file links (default: the public repository's head)
 //   --preview  do not require that revision's guide and client to be public yet (a trial before publication)
@@ -25,7 +25,7 @@ const NEEDED = ['chat:write', 'groups:history', 'files:read', 'files:write']
 
 const guest = (opt('guest') ?? '').toLowerCase(), channel = opt('channel') ?? ''
 if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(guest) || !/^[CG][A-Z0-9]+$/.test(channel))
-  die('usage: node guest/issue.mjs --guest <name: lowercase letters, digits, . _ -> --channel <private channel ID C…> [--to <site>] [--out <file>] [--commit <sha>] [--service <url>] [--register] [--force] [--preview]')
+  die('usage: node guest/issue.mjs --guest <name: lowercase letters, digits, . _ -> --channel <private channel ID C…> [--to <site>[,<site>…]] [--out <file>] [--commit <sha>] [--service <url>] [--force] [--preview]')
 
 async function secret(prompt) {
   if (!process.stdin.isTTY) { let s = ''; for await (const c of process.stdin) s += c; return s.trim() }
@@ -60,25 +60,18 @@ const hist = await slack('conversations.history', { channel, limit: '1' })
 if (!hist.ok) die(`the guest bot cannot read ${channel}: ${hist.error}${['channel_not_found', 'not_in_channel'].includes(hist.error) ? ' — invite it to its private channel (/invite @' + me.user + ')' : ''}`)
 console.log(`channel ${channel}: the guest bot reads its history`)
 
-// 3. The site: its name, and whether the binding is registered there.
+// 3. The sites the guest may ask (their bots must be invited to the channel; the guest's bot cannot list members).
 const service = (opt('service') ?? 'http://localhost:8796/').replace(/\/?$/, '/')
-const get = async path => { try { const r = await fetch(new URL(path, service), { signal: AbortSignal.timeout(5000) }); return r.ok ? await r.json() : null } catch { return null } }
-const health = await get('health')
-const to = (opt('to') ?? health?.site ?? '').toLowerCase()
-if (!to) die(`give --to <site> (no guild service answered at ${service})`)
-if (health && health.team && health.team !== me.team_id) die(`the guild service at ${service} is in workspace ${health.team}, the guest bot in ${me.team_id}`)
-const bindings = (await get('api/guests'))?.guests ?? null
-const bound = bindings?.find(g => g.name === guest)
-const same = bound && bound.channel === channel && bound.bot === me.user_id
-console.log(`\nBinding to register on ${to} (Settings → Guests):\n  guest name          ${guest}\n  private channel ID  ${channel}\n  guest bot user ID   ${me.user_id}`)
-if (same) console.log(`  → already registered at ${service}${bound.enabled === false ? ' (disabled: enable it there)' : ''}`)
-else if (bound) die(`  → ${service} has a different binding named ${guest} (channel ${bound.channel}, bot ${bound.bot}): remove it there first`)
-else if (flag('register')) {
-  const r = await fetch(new URL('settings/guests', service), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: guest, channel, bot: me.user_id }) }).catch(e => ({ ok: false, json: async () => ({ error: e.message }) }))
-  const j = await r.json().catch(() => ({}))
-  if (!r.ok) die(`  → not registered: ${j.error ?? r.status}`)
-  console.log(`  → registered at ${service}`)
-} else console.log(bindings ? `  → not registered yet at ${service}: add it on its Settings page, or run this again with --register` : `  → register it on the site's guild page (no guild service answered at ${service})`)
+const health = await fetch(new URL('health', service), { signal: AbortSignal.timeout(5000) }).then(r => r.ok ? r.json() : null).catch(() => null)
+const to = (opt('to') ?? health?.site ?? '').split(',').map(x => x.trim().toLowerCase()).filter(Boolean)
+if (!to.length) die(`give --to <site>[,<site>…] (no guild service answered at ${service})`)
+if (to.some(x => !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(x))) die('--to: site names (letters, digits, . _ -), separated by commas')
+if (health?.team && health.team !== me.team_id) die(`the guild service at ${service} is in workspace ${health.team}, the guest bot in ${me.team_id}`)
+if (health && to.includes(health.site)) {
+  const seen = (health.guestChannels ?? []).some(c => c.id === channel)
+  console.log(`${health.site}: ${seen ? 'its bot is in the channel' : `its bot is NOT in ${channel} yet — invite @${health.botName ?? 'its bot'} there`}`)
+}
+console.log(`the guest may ask: ${to.join(', ')} (default ${to[0]}). Each site's bot must be in the channel.`)
 
 // 4. The public revision the file links.
 let commit = opt('commit')
@@ -103,7 +96,7 @@ if (existsSync(out) && !flag('force')) die(`${out} exists: --force replaces it (
 const here = dirname(new URL(import.meta.url).pathname)
 const text = readFileSync(join(here, 'guild-guest.template.md'), 'utf8')
   .replace('https://github.com/iwaag/pj-agguild', REPO).replace('<release-commit>', commit).replace('<guest>', guest).replace('<workspace-id>', me.team_id)
-  .replace('<private-channel-id>', channel).replace('<site>', to).replace('<guest-bot-token>', token)
+  .replace('<private-channel-id>', channel).replace('["<site>"]', JSON.stringify(to)).replace('<guest-bot-token>', token)
 if (/<[a-z-]+>/.test(redact(text).replace('<bot_token>', ''))) die('the template has a placeholder this tool does not know')
 mkdirSync(dirname(out), { recursive: true, mode: 0o700 })
 writeFileSync(out, text, { mode: 0o600 })

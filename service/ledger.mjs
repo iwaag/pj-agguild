@@ -1,7 +1,7 @@
 // The guild ledger: one SQLite file in AGDEV_SERVICE_DATA. Everything this site knows about the guild
 // channel and its requests is here; Slack is the transport, WFE owns the runs.
 //
-// A request (one root post) keeps its root, requester, revisions and recruitment; `guest` names the guest binding it
+// A request (one root post) keeps its root, requester, revisions and recruitment; `guest` names the guest it
 // came through (null for the regular guild channel), and its channel is where every post about it goes. Each site taking part in it is a
 // participant: this site's own participation is the row with pkey 'self'; another site is keyed by the Slack identity
 // that posts for it (its bot user), so two sites whose display names coincide stay apart. Reports belong to a
