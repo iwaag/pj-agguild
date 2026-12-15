@@ -18,3 +18,4 @@ services:
     health: /health
     watch: [service]
     secrets: [SLACK_APP_TOKEN, SLACK_BOT_TOKEN]
+    requests: /api/person-requests

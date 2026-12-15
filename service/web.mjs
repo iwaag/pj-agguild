@@ -13,7 +13,7 @@ const size = n => n == null ? '' : n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1
 
 const STATE_TEXT = {
   candidate: 'Waiting for your decision', passed: 'Passed', offered: 'Offered; waiting for the requester to select a site',
-  selected: 'Selected', accepting: 'Accepted; confirming in the thread before starting', started: 'Starting the run', running: 'Running', reporting: 'Posting the report', reported: 'Reported; waiting for the acknowledgement',
+  selected: 'Selected', accepting: 'Accepted; confirming in the thread before starting', ready: 'Accepted in a conversation; the conversation commissions the work', started: 'Starting the run', running: 'Running', reporting: 'Posting the report', reported: 'Reported; waiting for the acknowledgement',
   received: 'Received', delivered: 'Delivered to the guest (report and files shared; no acknowledgement expected)', 'changes-requested': 'Changes requested', withdrawn: 'Withdrawn', 'not-selected': 'Another site was selected', 'other-site': 'Addressed to another site',
   closed: 'Recruitment closed before a decision here', 'too-late': 'Accepted after recruitment closed; not started', taken: 'Another site accepted first',
   posting: 'Posting', posted: 'Posted; waiting for sites', 'in-progress': 'In progress', working: 'Working', seen: 'Seen',
@@ -46,6 +46,11 @@ export function serve({ port, engine, ledger, config, core, log, status, dataDir
     if (r.guest) { const n = engine.guestChannels.get(r.channel); return `guest ${r.guest} · guest channel ${n && n !== r.channel ? `#${n}` : r.channel}${engine.guestChannels.has(r.channel) ? '' : ' (this site\'s bot is no longer in it)'}` }
     return `guild channel ${r.channel === c.channel && c.channelName ? `#${c.channelName}` : r.channel}`
   }
+
+  // aghangout beside WFE (the conversation page; config hangoutUrl overrides): a new draft citing one revision.
+  const hangout = () => config.get().hangoutUrl || new URL('../hangout/', core.base).toString()
+  const discussUrl = r => `${hangout()}?guild=${enc(r.id)}&rev=${r.revision}`
+  const roomUrl = room => `${hangout()}?conv=${enc(room)}`
 
   const list = () => {
     const rs = ledger.requests()
@@ -155,7 +160,7 @@ export function serve({ port, engine, ledger, config, core, log, status, dataDir
         <p>Intake agent: <b>${esc(c.intake ?? '(none set: Settings)')}</b><br><span class="mut">It decides after your acceptance whether to answer directly, ask one of this site's workflows or propose a new project (which needs your second approval here).</span><br>
         It may ask any workflow of this site that takes requests, or propose a new project.</p>
         <form method="post" action="/request/${enc(id)}/accept"><input type="hidden" name="revision" value="${r.revision}">
-          <p class="mut">${r.guest ? `A guest request: every site in the guest's channel sees it, and the first acceptance in the thread takes it. Accept posts a short “Accepted by ${esc(c.site)}” in the guest's thread and starts, unless another site accepted first. Your comment, questions and approvals stay on this site; the guest can only ask and read.` : r.mode === 'addressed' ? 'Addressed to this site: Accept says so in the thread and starts.' : r.mode === 'all' ? 'Open to all: Accept says so in the thread and starts at once, unless the requester closed recruitment first.' : 'Open, select one: Accept posts an offer; the run starts only after the requester selects this site.'} Nothing has been submitted yet; no agent has read the request.</p>
+          <p class="mut">${r.guest ? `A guest request: every site in the guest's channel sees it, and the first acceptance in the thread takes it. Accept posts a short “Accepted by ${esc(c.site)}” in the guest's thread and starts, unless another site accepted first. Your comment, questions and approvals stay on this site; the guest can only ask and read.` : r.mode === 'addressed' ? 'Addressed to this site: Accept says so in the thread and starts.' : r.mode === 'all' ? 'Open to all: Accept says so in the thread and starts at once, unless the requester closed recruitment first.' : 'Open, select one: Accept posts an offer; the run starts only after the requester selects this site.'} Nothing has started yet.</p>
           ${inputsHtml(r, input)}
           <input name="comment" placeholder="${r.guest ? 'Optional comment for the intake, kept with the approval (not posted to the guest)' : 'Optional comment, posted with the acceptance and kept with the approval'}">
           <div class="mut" style="margin-top:.4rem">Text that would be submitted to the intake (revision r${r.revision}):</div><pre>${esc(preview)}</pre>
@@ -168,12 +173,14 @@ export function serve({ port, engine, ledger, config, core, log, status, dataDir
       const children = JSON.parse(s.children ?? '[]')
       const [ws, wf, run] = (s.run_ref ?? '').split('/')
       const myReps = ledger.reports(id).filter(x => x.pkey === SELF)
+      const conv = s.conversation ? JSON.parse(s.conversation) : null
       own = `<h2>This site's part</h2><div class="card"><div class="state st-${s.state}">${esc(STATE_TEXT[s.state] ?? s.state)}</div>
         ${s.approved_by ? `<div class="mut">Approved by ${esc(s.approved_by)} at ${when(s.approved_at)}: revision r${s.approved_revision}${s.approval_via && s.approval_via !== 'page' ? ` (in Slack, ${esc(s.approval_via)})` : ' (on this page)'}${s.approval_comment ? `; comment: “${esc(s.approval_comment)}”` : ''}</div>` : ''}
         ${frozen.length ? `<div>Input approved with r${s.approved_revision}: ${frozen.map(f => `<a href="/request/${enc(id)}/file/${enc(f.file_id)}">${esc(f.name)}</a> <span class="mut">${esc(size(f.size))}, sha256 ${esc(f.sha256.slice(0, 12))}…</span>`).join('; ')}</div>` : ''}
         ${s.intake ? `<div>Intake: <code>${esc(s.intake)}</code>${s.route ? ` · route: <b>${esc(s.route)}</b>` : ''}</div>${s.route_why ? `<div class="mut">Why: ${esc(s.route_why)}</div>` : ''}` : ''}
+        ${conv ? `<div>Taken in a conversation: <a href="${esc(roomUrl(conv.room))}" target="_blank" rel="noopener">${esc(conv.room)}</a> #${conv.message} · carried out by <code>${esc(conv.conductor)}</code> · no intake run</div>${conv.decision ? `<div class="mut">The owner's words: “${esc(conv.decision)}”</div>` : ''}${conv.notified && !conv.notified.ok ? `<div class="err">The conductor was not told that it is ready: ${esc(conv.notified.error)}${conv.notified.final ? ' (the room\'s next conductor finds it with tools/guild status)' : ' (retried)'}</div>` : ''}` : ''}
         ${s.run_ref ? `<div>Run: <a href="${esc(core.runPage(ws, wf, run))}">${esc(s.run_ref)}</a> · ${esc(s.run_status ?? '')} <span class="mut">(receipt ${esc(s.receipt)})</span></div>` : ''}
-        ${children.length ? `<div>Delegated: ${children.map(ch => `${esc(ch.target ?? '')} → ${ch.page ? `<a href="${esc(ch.page)}">${esc(ch.ref)}</a>` : 'not yet bound'}${ch.state ? ` (${esc(ch.state)})` : ''}`).join('; ')}</div>` : ''}
+        ${children.length ? `<div>${conv ? 'Work commissioned in the conversation' : 'Delegated'}: ${children.map(ch => `${esc(ch.target ?? '')} → ${ch.page ? `<a href="${esc(ch.page)}">${esc(ch.ref)}</a>` : 'not yet bound'}${ch.state ? ` (${esc(ch.state)})` : ''}${ch.note ? ` <span class="mut">${esc(ch.note)}</span>` : ''}`).join('; ')}</div>` : ''}
         ${s.submit_error ? `<div class="err">Submission: ${esc(s.submit_error)}</div>` : ''}
         ${myReps.map(x => reportHtml(r, x)).join('')}
         ${ledger.postsOf(id).filter(p => ledger.postFiles(p.key).length).map(p => `<div class="mut">Files of ${esc(p.kind)}:</div>${filesOfPost(p)}`).join('')}</div>`
@@ -194,6 +201,7 @@ export function serve({ port, engine, ledger, config, core, log, status, dataDir
         <div class="mut">Source: <b>${esc(sourceOf(r))}</b>${r.guest ? ` · bot ${esc(r.author)} · use-only: decided and answered on this page` : ''}</div>
         <div class="mut">${r.direction === 'in' ? `Requester: ${esc(r.author_name ?? r.author)}${r.author_site && !r.guest ? ` (site ${esc(r.author_site)})` : ''}${r.to_site ? ` · addressed to ${esc(r.to_site)}` : ''}` : `Posted by ${esc(r.posted_by ?? r.author_name ?? c.site)}${r.to_site ? ` to ${esc(r.to_site)}` : ''}`} · ${slackTime(r.root_ts)}${r.permalink ? ` · <a href="${esc(r.permalink)}">open in Slack</a>` : ''}</div>
         <pre>${esc(r.body)}</pre>${revs.length > 1 ? `<div class="mut">Edited: revision r${r.revision} of ${revs.length}.</div>` : ''}
+        ${r.direction === 'in' ? `<div class="row" style="margin-top:.4rem"><a href="${esc(discussUrl(r))}" target="_blank" rel="noopener">Discuss r${r.revision} with Ponderer in a new conversation ↗</a><span class="mut">Prepares a draft citing this revision; nothing is posted, accepted or read by an agent until you send it.</span></div>` : ''}
         ${r.notice_state && r.notice_state !== 'active' && r.notice_state !== 'withdrawn' ? `<div class="mut">Notice ${esc(r.notice_state)}</div>` : ''}${close}</div>
       ${decide}${own}${promptsHtml(r)}
       ${r.direction === 'out' ? '<h2>Sites</h2>' : ledger.participants(id).some(p => p.pkey !== SELF) ? '<h2>Other sites in this thread</h2>' : ''}${participantsHtml(r, by)}
@@ -238,8 +246,16 @@ export function serve({ port, engine, ledger, config, core, log, status, dataDir
         if (p === '/') return html(res, 200, list())
         if (p === '/settings') return html(res, 200, await settings())
         if (p === '/api/requests') return json(res, 200, { site: config.get().site, requests: ledger.requests(), undelivered: ledger.undelivered() })
+        // ensure_notification p3: the owner's requests in agdev's provider contract (project.yaml services.guild.requests)
+        if (p === '/api/person-requests') {
+          try { return json(res, 200, { schema: 'agdev.person-requests.v1', complete: true, at: new Date().toISOString(), requests: engine.ownerRequests() }) }
+          catch (e) { return json(res, 500, { schema: 'agdev.person-requests.v1', complete: false, error: e.message }) }
+        }
+        if (p === '/api/notices/reconcile') return json(res, 200, await engine.reconcileNotices())
         if (p === '/api/guests') return json(res, 200, { channels: [...engine.guestChannels].map(([id, name]) => ({ id, name })) })
         let m
+        if ((m = /^\/api\/requests\/([^/]+)\/citation$/.exec(p))) return json(res, 200, engine.citation(decodeURIComponent(m[1]), url.searchParams.get('revision')))
+        if ((m = /^\/api\/requests\/([^/]+)\/inputs$/.exec(p))) return json(res, 200, engine.inputFiles(decodeURIComponent(m[1]), url.searchParams.get('revision')))
         if ((m = /^\/api\/requests\/([^/]+)$/.exec(p))) {
           const id = decodeURIComponent(m[1]); const r = ledger.request(id)
           return r ? json(res, 200, { request: r, participants: ledger.participants(id), reports: ledger.reports(id), input: r.direction === 'in' ? engine.inputs(r) : null, files: ledger.files(id), prompts: ledger.prompts(id), approvals: ledger.approvals(id), commands: ledger.commands(id), thread: ledger.thread(r.channel, r.root_ts), timeline: ledger.timeline(id), posts: ledger.postsOf(id).map(x => ({ ...x, files: ledger.postFiles(x.key) })) }) : json(res, 404, { error: 'no such request' })
@@ -268,15 +284,19 @@ export function serve({ port, engine, ledger, config, core, log, status, dataDir
         engine.reconcile().catch(e => log(`reconcile: ${e.message}`))
         return back('/settings')
       }
+      if (p === '/api/notices/reconcile') return json(res, 200, await engine.reconcileNotices({ apply: true }))
       if (p === '/api/requests') { const r = await engine.postRequest({ text: f.text, to: f.mode === 'addressed' || (!f.mode && f.to) ? f.to : null, mode: f.mode, by }); return back('/', { post: r }) }
       let m
       if ((m = /^\/posts\/([^/]+)\/files\/(\d+)\/retry$/.exec(p))) { const k = decodeURIComponent(m[1]); await engine.retryFile(k, m[2]); const post = ledger.post(k); return back(post?.request_id ? `/request/${enc(post.request_id)}` : '/') }
+      // A conversation's acceptance (agguild p5): the work it commissioned and its report.
+      if ((m = /^\/api\/requests\/([^/]+)\/work$/.exec(p))) return json(res, 200, engine.work(decodeURIComponent(m[1]), { ref: f.ref, target: f.target, delegation: f.delegation, note: f.note, by: f.by }))
+      if ((m = /^\/api\/requests\/([^/]+)\/report$/.exec(p))) return json(res, 200, await engine.deliverResult(decodeURIComponent(m[1]), { summary: f.summary, files: f.files ?? [], bundles: f.bundles ?? [], links: f.links ?? [], by: f.by }))
       if ((m = /^\/(?:api\/)?requests?\/([^/]+)\/inputs\/retry$/.exec(p))) { const id = decodeURIComponent(m[1]); const input = await engine.retryInputs(id); return back(`/request/${enc(id)}`, { input }) }
       if ((m = /^\/(?:api\/)?requests?\/([^/]+)\/(accept|pass|select|ack|changes|confirm|close|answer)$/.exec(p))) {
         const id = decodeURIComponent(m[1])
         const act = m[2]
         let out = null
-        if (act === 'accept') out = await engine.accept(id, { revision: f.revision, by, comment: f.comment?.trim() || null, via: 'page' })
+        if (act === 'accept') out = await engine.accept(id, { revision: f.revision, by, comment: f.comment?.trim() || null, via: 'page', conversation: f.conversation ?? null })
         if (act === 'pass') await engine.pass(id, { by, reason: f.reason })
         if (act === 'select') await engine.select(id, { site: f.site, pkey: f.pkey, by })
         if (act === 'ack') out = await engine.acknowledge(id, { report: f.report, by, text: f.text })

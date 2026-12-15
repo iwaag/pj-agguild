@@ -107,9 +107,11 @@ command words are English in every language; everything after them is kept exact
 1. A new top-level post becomes a **candidate** on each site's local list. Addressed to another site, it is
    only listed.
 2. The owner sees the request, its revision, the intake agent (which may ask any of the site's workflows that
-   take requests, or propose a new project), on the site's page and in a notice. Nothing runs and
-   no agent reads the request before the owner accepts.
-3. **Accept** records the owner's decision on that revision. An edited request needs a new decision; later
+   take requests, or propose a new project), on the site's page and in a notice. Nothing starts before the owner
+   accepts.
+3. **Accept** records the owner's decision on that revision (on the page: the automatic route below; or in a
+   conversation at the site, where the owner and the site's agent agree on the approach first, step 4 is that
+   conversation's, and the same checks and thread words apply). An edited request needs a new decision; later
    replies never extend what was approved. Then, by kind: addressed and open-to-all post `Accepted by …` and
    start; select-one posts `Offer from …` and starts only after `Selected: <this site>`.
 4. The site's intake agent (ponderer's `guild-intake`) reads the approved request and chooses one route, shown

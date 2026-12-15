@@ -122,7 +122,9 @@ export class Ledger {
     for (const [c, t] of [['mode', 'TEXT'], ['recruit', "TEXT NOT NULL DEFAULT 'open'"], ['close_ts', 'TEXT'], ['close_by', 'TEXT'], ['posted_by', 'TEXT'], ['guest', 'TEXT']])
       if (!have.has(c)) this.db.exec(`ALTER TABLE requests ADD COLUMN ${c} ${t}`)
     // agguild p4: the client's own reference, what a revision declares, a kept file's digest, the frozen input list.
-    for (const [table, c] of [['requests', 'ref'], ['requests', 'taken_by'], ['revisions', 'decl'], ['files', 'sha256'], ['participants', 'approved_inputs']])
+    // agguild p5: an acceptance taken in a conversation (participants.conversation: room, decision message, conductor,
+    // acceptance id, the conductor's continuation) instead of the automatic intake.
+    for (const [table, c] of [['requests', 'ref'], ['requests', 'taken_by'], ['revisions', 'decl'], ['files', 'sha256'], ['participants', 'approved_inputs'], ['participants', 'conversation'], ['requests', 'notice_rev']])
       if (!this.cols(table).has(c)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${c} TEXT`)
     if (Number(this.get('schema') ?? 1) >= 2) return
     this.tx(() => {

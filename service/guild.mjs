@@ -145,7 +145,7 @@ export function submissionText(r, p, { mySite }) {
     '--- end of request ---',
     '',
     ...inputLines(p),
-    'Any workflow of this site that takes requests may be asked for the work (wfe delegate targets).',
+    'Any workflow of this site that takes requests may be asked for the work (agdev core delegate targets).',
     'A new project may be proposed when none fits; it is created only after the owner approves that proposal.',
     'Do what the request asks within its words. Finish with a short, self-contained result: it is posted to the requester\'s Slack thread, where nobody can open this installation\'s links or files.',
   ].filter((l, i, a) => l !== '' || a[i - 1] !== '').join('\n')

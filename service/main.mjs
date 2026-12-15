@@ -58,3 +58,7 @@ every(60_000, 'prompts', () => engine.prompts())
 every(90_000, 'files', () => engine.fetchFiles())
 every(10 * 60_000, 'reconcile', () => engine.reconcile())
 every(15 * 60_000, 'address', findUrl)
+// ensure_notification p3: notices follow the ledger's facts, also after a restart (withdrawals only; see reconcileNotices)
+const repairNotices = async () => { const r = await engine.reconcileNotices({ apply: true }); for (const d of r.applied) if (d.result && d.result !== 'recorded') log(`notice ${d.notice}: ${d.change} → ${d.result}`) }
+setTimeout(() => repairNotices().catch(e => log(`notice repair: ${e.message}`)), 20_000)
+every(15 * 60_000, 'notice repair', repairNotices)
