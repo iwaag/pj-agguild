@@ -11,14 +11,15 @@ to any other site.
 
 | What | Repository | Revision |
 | --- | --- | --- |
-| agdev core and installer | https://github.com/iwaag/agdev | `460e423` |
-| summoner (the installer's bootstrap pin; it has `create`, which the guild intake uses for a new project) | https://github.com/iwaag/pj-summoner | `17eff2e` |
-| public catalog (projects, pins and the fragment `confirm`) | https://github.com/iwaag/mycatalog | `cddb484` |
-| conversation page with notices (お知らせ) | https://github.com/iwaag/pj-aghangout | `430ab56` |
-| conversation partner of aghangout and the guild intake (required), with its orchestration cards | https://github.com/iwaag/pj-ponderer | `1bc0a79` |
-| notices service (`schedule`) | https://github.com/iwaag/pj-signaller | `ef33ea3` |
-| recovery and coordination (required) | https://github.com/iwaag/pj-warden | `58ae553` |
-| guild participant (this project) | https://github.com/iwaag/pj-agguild | `7d68112` (the catalog's pin; this guide may be newer) |
+| agdev core and installer | https://github.com/iwaag/agdev | `c81199b` |
+| summoner (the installer's bootstrap pin; it has `create`, which the guild intake uses for a new project) | https://github.com/iwaag/pj-summoner | `a4f65af` |
+| editor page (agdevgui, installed by step 2) | https://github.com/iwaag/pj-agdevgui | `0c246c2` |
+| public catalog (projects, pins and the fragment `confirm`) | https://github.com/iwaag/mycatalog | `fbb884d` |
+| conversation page with notices (お知らせ) | https://github.com/iwaag/pj-aghangout | `fdd9530` |
+| conversation partner of aghangout and the guild intake (required), with its orchestration cards | https://github.com/iwaag/pj-ponderer | `109925b` |
+| notices service (`schedule`) | https://github.com/iwaag/pj-signaller | `e843e85` |
+| recovery and coordination (required) | https://github.com/iwaag/pj-warden | `0d96695` |
+| guild participant (this project) | https://github.com/iwaag/pj-agguild | `c0c5a1b` (the catalog's pin; this guide may be newer) |
 
 A newer head of any of these should also work. If something is missing at these revisions, tell the guild in
 the channel or tell the person who invited you.
@@ -34,18 +35,18 @@ the channel or tell the person who invited you.
 
 ## 1. Install agdev from GitHub
 
-Follow [the core's install guide](https://github.com/iwaag/agdev/blob/460e423/docs/install.md#from-github-on-a-new-linux-host)
+Follow [the core's install guide](https://github.com/iwaag/agdev/blob/c81199b/docs/install.md#from-github-on-a-new-linux-host)
 up to and including `bootstrap-projects`. That covers host preparation, `instance.toml`, the `agdevctl`
 steps, the model login as the core account, and the summoner's arrival.
 
 **Check:** `$A status` lists every service as running, and `$W summon status` shows project `summoner`.
 `$W workflows summoner` lists `create`.
 
-The commands below use two shorthands from that guide, with your root in place of `/srv/agdev`:
+The commands below use two shorthands from that guide, with your root in place of `/srv/agdev`. `$W` is the installed `agdev` launcher with its `core` argument (there is no `wfe` binary):
 
 ```sh
 A="sudo /srv/agdev/config/install/agdevctl --config /srv/agdev/config/instance.toml"
-W="sudo -u agdev-exec /srv/agdev/data/area/bin/wfe"
+W="sudo -u agdev-exec /srv/agdev/data/area/bin/agdev core"
 ```
 
 ## 2. Summon the projects from iwaag's catalog
@@ -161,7 +162,7 @@ is in Slack: your profile → ⋮ → *Copy member ID*. The workspace ID is on t
 `/health` (`team`).
 
 ```sh
-# As the core account, with node (the folder `[tools] node` in instance.toml names) and wfe on its PATH:
+# As the core account, with node (the folder `[tools] node` in instance.toml names) and `agdev` (in `/srv/agdev/data/area/bin`) on its PATH:
 G="sudo -u agdev-exec env PATH=/opt/agdev-tools/node-v24.22.2/bin:/srv/agdev/data/area/bin:/usr/bin:/bin"
 O=/srv/agdev/data/area/.local/services/host/agguild/source/service/owner.mjs   # in the service's checkout
 $G node $O set --team T… --user U… --person <you>    # <you>: the installation's person, as in step 2
@@ -236,12 +237,12 @@ invited to a guest's channel (step 7).
    (fast-forward only; your history is kept):
 
    ```sh
-   $W summon acquire https://github.com/iwaag/pj-agguild 7d68112 --dry-run   # read what it will do
-   $W summon acquire https://github.com/iwaag/pj-agguild 7d68112
-   $W summon acquire https://github.com/iwaag/pj-ponderer 1bc0a79 --dry-run
-   $W summon acquire https://github.com/iwaag/pj-ponderer 1bc0a79
-   $W summon acquire https://github.com/iwaag/pj-summoner 17eff2e --dry-run
-   $W summon acquire https://github.com/iwaag/pj-summoner 17eff2e
+   $W summon acquire https://github.com/iwaag/pj-agguild c0c5a1b --dry-run   # read what it will do
+   $W summon acquire https://github.com/iwaag/pj-agguild c0c5a1b
+   $W summon acquire https://github.com/iwaag/pj-ponderer 109925b --dry-run
+   $W summon acquire https://github.com/iwaag/pj-ponderer 109925b
+   $W summon acquire https://github.com/iwaag/pj-summoner a4f65af --dry-run
+   $W summon acquire https://github.com/iwaag/pj-summoner a4f65af
    ```
 
    If a dry run says your copy has commits the public one lacks (runs your site made), ask your agent to merge
