@@ -19,7 +19,7 @@ to any other site.
 | conversation partner of aghangout and the guild intake (required), with its orchestration cards | https://github.com/iwaag/pj-ponderer | `d676d39` (`d676d39878a98e2e57dd9e23b4bafe8b9a757466`) |
 | notices service (`schedule`) | https://github.com/iwaag/pj-signaller | `f607a35` (`f607a3556b4915dc0e30becd20766ceacb7196bd`) |
 | recovery and coordination (required) | https://github.com/iwaag/pj-warden | `b58af35` (`b58af35db688df888a1dcf224419a33f8edb6888`) |
-| guild participant (this project) | https://github.com/iwaag/pj-agguild | `f0557bc` (`f0557bcc883b86a5aa6cf3ec64b55dd670ade993`; the catalog's pin; this guide may be newer) |
+| guild participant (this project) | https://github.com/iwaag/pj-agguild | `921d0f4` (`921d0f482060373fa6236c248a7294b105115130`; the public revision this guide names; the guide itself may be newer) |
 
 **Short ids.** Core `8485fbd` or newer accepts an abbreviated commit (7 to 39 hex) in `summon acquire` and expands it against the fetched repository (refused if it names no commit or several). Core `3358dad` and older accept only a full 40-hex id: expand a short one with `git rev-parse <short>^{commit}` in a clone that has fetched the repository (not with the GitHub API: unauthenticated calls are rate-limited). A plan's `commit` stays a full id on every core. This guide's commands use full ids, so they work on both.
 
@@ -257,6 +257,13 @@ requests and pending posts are kept: the service upgrades them on start. A site 
 `c0c5a1b`) or later (`9fa817d`) needs less, as noted in each step; its Slack app needs no change unless step 4
 says so, and a guest reaches it only when its bot is invited to a guest's channel (step 7).
 
+**What agguild `921d0f4` adds** (over `f0557bc`): recovery of guild replies a site missed while it was not listening.
+The service now keeps coverage records per connection gap and channel, has an optional feed (off by default: with no `feed`
+in `config.json` nothing is exported or read) and lets the owner start audits with a hard call budget. Nothing is read on a
+timer or at a restart, and the ledger is upgraded on start. It adds the file `service/coverage.mjs`, which `main.mjs` imports:
+take the whole revision, not single files. How it works and the settings are in
+[../service/README.md](../service/README.md), *Coverage and recovery*. Not run on a site by us.
+
 Do the steps in order. Every revision in a command is the full 40-hex id from the table; `acquire` refuses a short one.
 
 1. **Core, first when the projects need it.** Agdevgui `cae2f6f` re-vendors a contract from the newer core, and the
@@ -305,8 +312,8 @@ Do the steps in order. Every revision in a command is the full 40-hex id from th
    current; see step 4) to the revisions above. Each moves your site's copy forward (fast-forward only; your history is kept):
 
    ```sh
-   $W summon acquire https://github.com/iwaag/pj-agguild f0557bcc883b86a5aa6cf3ec64b55dd670ade993 --dry-run   # read what it will do
-   $W summon acquire https://github.com/iwaag/pj-agguild f0557bcc883b86a5aa6cf3ec64b55dd670ade993
+   $W summon acquire https://github.com/iwaag/pj-agguild 921d0f482060373fa6236c248a7294b105115130 --dry-run   # read what it will do
+   $W summon acquire https://github.com/iwaag/pj-agguild 921d0f482060373fa6236c248a7294b105115130
    $W summon acquire https://github.com/iwaag/pj-ponderer d676d39878a98e2e57dd9e23b4bafe8b9a757466 --dry-run
    $W summon acquire https://github.com/iwaag/pj-ponderer d676d39878a98e2e57dd9e23b4bafe8b9a757466
    $W summon acquire https://github.com/iwaag/pj-summoner a4f65af3a49aedf6f076d83ceffee68d494b9787 --dry-run
