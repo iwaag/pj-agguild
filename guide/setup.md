@@ -11,15 +11,15 @@ to any other site.
 
 | What | Repository | Revision |
 | --- | --- | --- |
-| agdev core and installer | https://github.com/iwaag/agdev | `c81199b` |
+| agdev core and installer | https://github.com/iwaag/agdev | `3358dad` |
 | summoner (the installer's bootstrap pin; it has `create`, which the guild intake uses for a new project) | https://github.com/iwaag/pj-summoner | `a4f65af` |
-| editor page (agdevgui, installed by step 2) | https://github.com/iwaag/pj-agdevgui | `0c246c2` |
-| public catalog (projects, pins and the fragment `confirm`) | https://github.com/iwaag/mycatalog | `fbb884d` |
-| conversation page with notices (お知らせ) | https://github.com/iwaag/pj-aghangout | `fdd9530` |
-| conversation partner of aghangout and the guild intake (required), with its orchestration cards | https://github.com/iwaag/pj-ponderer | `109925b` |
-| notices service (`schedule`) | https://github.com/iwaag/pj-signaller | `e843e85` |
-| recovery and coordination (required) | https://github.com/iwaag/pj-warden | `0d96695` |
-| guild participant (this project) | https://github.com/iwaag/pj-agguild | `c0c5a1b` (the catalog's pin; this guide may be newer) |
+| editor page (agdevgui, installed by step 2) | https://github.com/iwaag/pj-agdevgui | `cae2f6f` |
+| public catalog (projects, pins and the fragment `confirm`) | https://github.com/iwaag/mycatalog | `22f0bdd` |
+| conversation page with notices (お知らせ) | https://github.com/iwaag/pj-aghangout | `1f7fe7b` |
+| conversation partner of aghangout and the guild intake (required), with its orchestration cards | https://github.com/iwaag/pj-ponderer | `d676d39` |
+| notices service (`schedule`) | https://github.com/iwaag/pj-signaller | `f607a35` |
+| recovery and coordination (required) | https://github.com/iwaag/pj-warden | `b58af35` |
+| guild participant (this project) | https://github.com/iwaag/pj-agguild | `1393f05` (the catalog's pin; this guide may be newer) |
 
 A newer head of any of these should also work. If something is missing at these revisions, tell the guild in
 the channel or tell the person who invited you.
@@ -35,7 +35,7 @@ the channel or tell the person who invited you.
 
 ## 1. Install agdev from GitHub
 
-Follow [the core's install guide](https://github.com/iwaag/agdev/blob/c81199b/docs/install.md#from-github-on-a-new-linux-host)
+Follow [the core's install guide](https://github.com/iwaag/agdev/blob/3358dad/docs/install.md#from-github-on-a-new-linux-host)
 up to and including `bootstrap-projects`. That covers host preparation, `instance.toml`, the `agdevctl`
 steps, the model login as the core account, and the summoner's arrival.
 
@@ -198,6 +198,9 @@ Please review this sentence for clarity: "The system aims to let users achieve t
    then its route and reason (here: `workflow: agguild/review-passage`) and the child run.
 4. When the work ends, `Report from site-b: …` appears in the thread, with any files attached under it. The
    requester replies `Received: site-b`, and the request page shows **Received**.
+5. A reply from the requester after the delivery (anything other than `Received`) reopens the matter as a
+   **follow-up**: your site gets a new decision for that reply, with the same Pass or Accept choice, and nothing
+   starts until you accept (guide/participation.md, *Follow-ups*). Needs agguild `1393f05` or newer.
 
 After an Accept, you can confirm that a retry cannot start a second run. The same submission key returns the
 same run (`duplicate: true`):
@@ -227,6 +230,10 @@ request, offers and selection, closing, owner commands, reports with files and a
 A site that joined with the P1 guide (agguild `d17a091` or `afaf87d`) updates in place. Its ledger, open
 requests and pending posts are kept: the service upgrades them on start.
 
+A site on the previous round of this guide (agguild `c0c5a1b`) needs only step 1 to reach this one: it brings
+follow-ups (a requester's reply after delivery reopens a decision; `Follow-up …` posts) and ponderer's matching
+intake. Bring the other projects in the table forward the same way if you want them current.
+
 A site already on a later revision (agguild `9fa817d` or newer) needs only step 1 to reach this one: agguild
 and ponderer together, because the new guild service lists a request's approved input files in the text it
 submits and the new intake reads them. Its Slack app needs no change, and a guest reaches it only when its bot is
@@ -237,10 +244,10 @@ invited to a guest's channel (step 7).
    (fast-forward only; your history is kept):
 
    ```sh
-   $W summon acquire https://github.com/iwaag/pj-agguild c0c5a1b --dry-run   # read what it will do
-   $W summon acquire https://github.com/iwaag/pj-agguild c0c5a1b
-   $W summon acquire https://github.com/iwaag/pj-ponderer 109925b --dry-run
-   $W summon acquire https://github.com/iwaag/pj-ponderer 109925b
+   $W summon acquire https://github.com/iwaag/pj-agguild 1393f05 --dry-run   # read what it will do
+   $W summon acquire https://github.com/iwaag/pj-agguild 1393f05
+   $W summon acquire https://github.com/iwaag/pj-ponderer d676d39 --dry-run
+   $W summon acquire https://github.com/iwaag/pj-ponderer d676d39
    $W summon acquire https://github.com/iwaag/pj-summoner a4f65af --dry-run
    $W summon acquire https://github.com/iwaag/pj-summoner a4f65af
    ```
