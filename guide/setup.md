@@ -11,17 +11,26 @@ to any other site.
 
 | What | Repository | Revision (short, with the full id: commands need the full one) |
 | --- | --- | --- |
-| agdev core and installer | https://github.com/iwaag/agdev | `3358dad` (`3358dadc1c2ebb6fea5e7ccacdeb43b45755b6d6`) |
+| agdev core and installer | https://github.com/iwaag/agdev | `8485fbd` (`8485fbddb91411e4b6f2361daf78547c30dafc3b`) |
 | summoner (the installer's bootstrap pin; it has `create`, which the guild intake uses for a new project) | https://github.com/iwaag/pj-summoner | `a4f65af` (`a4f65af3a49aedf6f076d83ceffee68d494b9787`) |
 | editor page (agdevgui, installed by step 2) | https://github.com/iwaag/pj-agdevgui | `cae2f6f` (`cae2f6f7ca830ed18012632c4f3a82cd132380ec`) |
-| public catalog (projects, pins and the fragment `confirm`) | https://github.com/iwaag/mycatalog | `22f0bdd` (`22f0bdd81b73de9b2b2485e33ac527a92236f67b`) |
+| public catalog (projects, pins and the fragment `confirm`) | https://github.com/iwaag/mycatalog | `d59c83d` (`d59c83dc22607229bfc84acac7addf845597d246`) |
 | conversation page with notices (お知らせ) | https://github.com/iwaag/pj-aghangout | `1f7fe7b` (`1f7fe7b65cb2970479444b7a804d0a59b09486ef`) |
 | conversation partner of aghangout and the guild intake (required), with its orchestration cards | https://github.com/iwaag/pj-ponderer | `d676d39` (`d676d39878a98e2e57dd9e23b4bafe8b9a757466`) |
 | notices service (`schedule`) | https://github.com/iwaag/pj-signaller | `f607a35` (`f607a3556b4915dc0e30becd20766ceacb7196bd`) |
 | recovery and coordination (required) | https://github.com/iwaag/pj-warden | `b58af35` (`b58af35db688df888a1dcf224419a33f8edb6888`) |
-| guild participant (this project) | https://github.com/iwaag/pj-agguild | `1393f05` (`1393f0537ec8e5ae5b94eccbe64a4c9c34769f7b`; the catalog's pin; this guide may be newer) |
+| guild participant (this project) | https://github.com/iwaag/pj-agguild | `f0557bc` (`f0557bcc883b86a5aa6cf3ec64b55dd670ade993`; the catalog's pin; this guide may be newer) |
 
-`summon acquire` accepts only a full 40-hex id. If you hold a short one, expand it with `git rev-parse <short>^{commit}` in a clone that has fetched the repository (not with the GitHub API: unauthenticated calls are rate-limited).
+**Short ids.** Core `8485fbd` accepts an abbreviated commit (7 to 39 hex) in `summon acquire` and expands it against the fetched repository (refused if it names no commit or several). Core `3358dad` and older accept only a full 40-hex id: expand a short one with `git rev-parse <short>^{commit}` in a clone that has fetched the repository (not with the GitHub API: unauthenticated calls are rate-limited). A plan's `commit` stays a full id on every core. This guide's commands use full ids, so they work on both.
+
+**What only an older core needs.** Read from the core's change `3358dad..8485fbd` (one commit, 4 files); not run on a site:
+
+| Workaround in this guide | Core `3358dad` or older | Core `8485fbd` |
+| --- | --- | --- |
+| expand a short id by hand (above) | needed | `acquire` does it |
+| manual page redeploy (step 3 of the update) | needed after your own `acquire` | `summon apply` redeploys a page whose checkout moved since its last recorded deployment (see step 3 for limits) |
+| by-hand merge when `acquire` says `diverged` | needed | still needed, or `follow --merge`; now documented in the core's `summon.md` |
+| `activate` exit 1 with `bin/wfe` | from an old *installed* `agdevctl`, whichever release it activates | same cause; the new release's own tool is not affected |
 
 A newer head of any of these should also work. If something is missing at these revisions, tell the guild in
 the channel or tell the person who invited you.
@@ -38,7 +47,7 @@ the channel or tell the person who invited you.
 
 ## 1. Install agdev from GitHub
 
-Follow [the core's install guide](https://github.com/iwaag/agdev/blob/3358dad/docs/install.md#from-github-on-a-new-linux-host)
+Follow [the core's install guide](https://github.com/iwaag/agdev/blob/8485fbddb91411e4b6f2361daf78547c30dafc3b/docs/install.md#from-github-on-a-new-linux-host)
 up to and including `bootstrap-projects`. That covers host preparation, `instance.toml`, the `agdevctl`
 steps, the model login as the core account, and the summoner's arrival.
 
@@ -51,11 +60,11 @@ The commands below use two shorthands from that guide, with your root in place o
 
 ```sh
 A="sudo /srv/agdev/config/install/agdevctl --config /srv/agdev/config/instance.toml"
-W="sudo -u agdev-exec /srv/agdev/data/area/bin/agdev core"   # core 3358dad or newer
+W="sudo -u agdev-exec /srv/agdev/data/area/bin/agdev core"   # core 3358dad or newer; written for 8485fbd
 # W="sudo -u agdev-exec /srv/agdev/data/area/bin/wfe"          # core 460e423 or older: no `agdev core` exists yet
 ```
 
-Everything below is written with `$W` for the core `3358dad` of the table. A site that has not updated its core uses the second line and the same arguments. The core account cannot read your home folder: put files it needs in `/tmp`.
+Everything below is written with `$W` for the core `8485fbd` of the table. A site that has not updated its core uses the second line and the same arguments. The core account cannot read your home folder: put files it needs in `/tmp`.
 
 ## 2. Summon the projects from iwaag's catalog
 
@@ -176,7 +185,7 @@ is in Slack: your profile → ⋮ → *Copy member ID*. The workspace ID is on t
 
 ```sh
 # As the core account, with node (the folder `[tools] node` in instance.toml names) and `agdev` (in `/srv/agdev/data/area/bin`) on its PATH.
-# The tool finds the service's data folder through `agdev core services`, so no `--data` is needed (core 3358dad or newer).
+# The tool finds the service's data folder through `agdev core services`, so no `--data` is needed (core 3358dad or newer; written for 8485fbd).
 G="sudo -u agdev-exec env PATH=/opt/agdev-tools/node-v24.22.2/bin:/srv/agdev/data/area/bin:/usr/bin:/bin"
 O=/srv/agdev/data/area/.local/services/host/agguild/source/service/owner.mjs   # in the service's checkout
 $G node $O set --team T… --user U… --person <you>    # <you>: the installation's person, as in step 2
@@ -251,30 +260,34 @@ says so, and a guest reaches it only when its bot is invited to a guest's channe
 Do the steps in order. Every revision in a command is the full 40-hex id from the table; `acquire` refuses a short one.
 
 1. **Core, first when the projects need it.** Agdevgui `cae2f6f` re-vendors a contract from the newer core, and the
-   current agdevgui and aghangout pages assume core `3358dad`; update the core before them. A site on core `460e423`
+   current agdevgui and aghangout pages assume core `3358dad` or newer; update the core before them. A site on core `460e423`
    or older can update only agguild, ponderer and summoner first (nothing there needs the newer core that we know of,
-   unverified), but not the pages. Skip this step if `$A status` already shows release `3358dad`.
+   unverified), but not the pages. Skip this step if `$A status` already shows release `8485fbd`.
 
-   Merge the public core into your site's copy and push it to your Gitea, as in step 2 below with `<project>` = `agdev` (core: `https://github.com/iwaag/agdev` at `3358dadc1c2ebb6fea5e7ccacdeb43b45755b6d6`),
+   Merge the public core into your site's copy and push it to your Gitea, as in step 2 below with `<project>` = `agdev` (core: `https://github.com/iwaag/agdev` at `8485fbddb91411e4b6f2361daf78547c30dafc3b`),
    then:
 
    ```sh
-   $A activate 3358dadc1c2ebb6fea5e7ccacdeb43b45755b6d6     # builds, selects and restarts; takes minutes; no run may be open
-   $A status                                                 # every service running, release 3358dad
+   $A activate 8485fbddb91411e4b6f2361daf78547c30dafc3b     # builds, selects and restarts; takes minutes; no run may be open
+   $A status                                                 # every service running, release 8485fbd
    ```
 
-   **Known on 3358dad:** `activate` can end with exit code 1 and
-   `FileNotFoundError: …/data/area/bin/wfe` from `check_health` (the installer's own health check still calls the old
-   launcher name). The release is already selected and the services are started by then; only the health report was
-   skipped. Check by hand: `$A status` shows all running and release `3358dad`, `$W services` shows no failed service,
+   **Known when updating from an older core:** `activate` can end with exit code 1 and
+   `FileNotFoundError: …/data/area/bin/wfe`. The cause is the *installed* `agdevctl` your site ran, one from before the
+   launcher rename (it checks health through `<area>/bin/wfe`), running against the new release, which no longer has that
+   launcher. It is not the new release's own installer: that one never calls `bin/wfe`, and the activation has already
+   put the new `agdevctl` in `config/install/`. The release is already selected and the services are started by then;
+   only the health report was skipped (the core's install guide, *Taking a newer core*, says the same). A site whose
+   installed `agdevctl` is already new does not meet it. Check by hand (use `config/install/agdevctl --config
+   config/instance.toml status` for the new tool): `$A status` shows all running and release `8485fbd`, `$W services` shows no failed service,
    and `sudo -u agdev-exec /srv/agdev/data/area/bin/agdev core --help` answers. If one of those fails, roll back.
    **Roll back:** `$A activate <full id of the previous release>` (the id `$A status` showed before). From now on `$W` is the `agdev core` form.
 2. **Projects.** Bring agguild, ponderer and summoner (and aghangout, agdevgui and the others, if you want them
    current; see step 4) to the revisions above. Each moves your site's copy forward (fast-forward only; your history is kept):
 
    ```sh
-   $W summon acquire https://github.com/iwaag/pj-agguild 1393f0537ec8e5ae5b94eccbe64a4c9c34769f7b --dry-run   # read what it will do
-   $W summon acquire https://github.com/iwaag/pj-agguild 1393f0537ec8e5ae5b94eccbe64a4c9c34769f7b
+   $W summon acquire https://github.com/iwaag/pj-agguild f0557bcc883b86a5aa6cf3ec64b55dd670ade993 --dry-run   # read what it will do
+   $W summon acquire https://github.com/iwaag/pj-agguild f0557bcc883b86a5aa6cf3ec64b55dd670ade993
    $W summon acquire https://github.com/iwaag/pj-ponderer d676d39878a98e2e57dd9e23b4bafe8b9a757466 --dry-run
    $W summon acquire https://github.com/iwaag/pj-ponderer d676d39878a98e2e57dd9e23b4bafe8b9a757466
    $W summon acquire https://github.com/iwaag/pj-summoner a4f65af3a49aedf6f076d83ceffee68d494b9787 --dry-run
@@ -300,13 +313,21 @@ Do the steps in order. Every revision in a command is the full 40-hex id from th
 
    `$W summon follow <repository> --merge` is documented to do the merge by itself when it is clean (a followed copy
    with its own history; conflicts change nothing and are alerted). This site has not tried it and we have not
-   verified it on 3358dad; use the sequence above if it does not.
+   verified it on 8485fbd; use the sequence above if it does not. The core's `summon.md` (*A site copy that diverged*) now
+   documents both this by-hand merge and `follow --merge` as the supported ways.
 
    The `agguild/guild` service restarts on the new main by itself. If `$W services --project agguild` still says
    `behind at <old> (main is <new>)` after a few minutes, run it with `--refresh`: it restarts within about ten seconds.
    **Check:** `$W services --project agguild` shows the new commit; `$W workflows ponderer` lists `guild-intake`
    as ready; `$W workflows summoner` lists `create`.
-3. **Pages (agdevgui, aghangout), until the core redeploys them itself.** `acquire` moves the project's copy, but `apply` redeploys a page only when
+3. **Pages (agdevgui, aghangout).**
+   **On core `8485fbd`:** `summon apply` also redeploys a page when the project's checkout is at a different commit than
+   its last recorded successful deployment (a deployment recorded by an older core has no commit and is repeated once).
+   So after your own `acquire`, run `$W summon apply --dry-run`; it should list `deploy` for the page, then
+   `$W summon apply`. If the dry run says nothing would change, or the page is still old, use the manual steps below.
+   We read this in the core's code and docs; we did not run it on a site.
+
+   **On core `3358dad` or older**, `acquire` moves the project's copy, but `apply` redeploys a page only when
    the copy was just acquired by `apply`, so after your own `acquire` the pages (`/wfe/`, `/hangout/`) stay old and
    `summon apply --dry-run` says "0 of 7 entries would change". Do both of these for each (the catalog's plan,
    `summonplans/<plan>.yaml`, pins each project's commit):
