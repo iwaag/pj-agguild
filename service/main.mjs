@@ -26,7 +26,11 @@ serve({ port, engine, ledger, config, core, log, status, dataDir: data })
 
 // The page's own address, as people open it (the service directory knows the node's name).
 const findUrl = async () => {
-  const u = await core.serviceUrl('agguild', process.env.AGDEV_SERVICE_NAME || 'guild').catch(() => null)
+  // B3: links in notices and posts use, in this order, the address set on the settings page, AGGUILD_PUBLIC_URL
+  // (e.g. http://<public_host>:8796/), the address the core's service directory reports, and the machine's host name
+  // (which other computers often cannot resolve).
+  const set = (config.get().baseUrl || process.env.AGGUILD_PUBLIC_URL || '').trim()
+  const u = set ? (set.endsWith('/') ? set : set + '/') : await core.serviceUrl('agguild', process.env.AGDEV_SERVICE_NAME || 'guild').catch(() => null)
   const url = u ?? `http://${hostname()}:${port}/`
   if (url !== config.get().publicUrl) { config.save({ publicUrl: url }); log(`page address: ${url}`) }
 }

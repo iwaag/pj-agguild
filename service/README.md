@@ -194,6 +194,8 @@ through the local WFE. Plain Node ≥ 24, no packages: `node service/main.mjs`.
 
 A JSON body (`content-type: application/json`) gets JSON back; a form gets a redirect.
 
+**Page address.** Links in notices and Slack posts use the address set under *Page address* on the settings page, else `AGGUILD_PUBLIC_URL`, else the address the core's service directory reports, else `http://<machine host name>:<port>/`. On a host whose name other computers cannot resolve (WSL2, a LAN without DNS) set it to `http://<public_host>:8796/`; it is re-checked every 15 minutes and on saving the settings.
+
 ## What reaches the owner (ensure_notification p3)
 
 `obligations.mjs` reads only this ledger, and only the requests that may need the owner (`ledger.attention()`:

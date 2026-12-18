@@ -271,6 +271,7 @@ export function serve({ port, engine, ledger, config, core, log, status, dataDir
           <select name="channel">${chans.map(ch => `<option value="${esc(ch.id)}|${esc(ch.name)}"${ch.id === c.channel ? ' selected' : ''}>#${esc(ch.name)}</option>`).join('') || '<option value="">(invite the bot to the guild channel first)</option>'}</select></label>
         <label style="display:block;margin-top:.6rem">Intake agent <span class="mut">(the workflow an accepted request is submitted to; it also needs the <code>agguild</code> submitter in submitters.json)</span>
           <select name="intake">${all.map(w => `<option value="${esc(w.id)}"${w.id === c.intake ? ' selected' : ''}>${esc(w.id)} — ${esc(short(w.when || w.intent, 80))}</option>`).join('')}</select></label>
+        <label style="display:block;margin-top:.6rem">Page address <span class="mut">(optional: the address other computers use to open this page, e.g. <code>http://&lt;public_host&gt;:8796/</code>. Links in notices and Slack posts use it; empty means the address the core reports, now ${esc(c.publicUrl ?? 'unknown')})</span><input name="baseUrl" value="${esc(c.baseUrl ?? '')}" placeholder="http://192.0.2.10:8796/" pattern="https?://.+"></label>
         <div class="row" style="margin-top:.6rem"><button class="primary">Save</button></div></form>
       <h2>Guest channels</h2><div class="card"><div class="mut">Every private channel this site's bot was invited to, other than the guild channel, is a guest channel: whoever the workspace's administrator put there may ask ${esc(c.site ?? 'this site')} for work with a request addressed to it, and can only ask and read (guide/guest-admin.md). You decide each request here. To stop taking requests from a channel, remove this site's bot from it in Slack.</div>
         ${engine.guestChannels.size ? `<ul>${[...engine.guestChannels].map(([id, name]) => `<li>#${esc(name)} <span class="mut">${esc(id)}</span></li>`).join('')}</ul>` : '<div class="mut" style="margin-top:.4rem">This site\'s bot is in no private channel besides the guild channel.</div>'}</div>
@@ -328,7 +329,8 @@ export function serve({ port, engine, ledger, config, core, log, status, dataDir
       const back = (to, body) => wantsJson ? json(res, 200, body ?? { ok: true }) : (res.writeHead(303, { location: to }), res.end())
       if (p === '/settings') {
         const [channel, channelName] = (f.channel ?? '').split('|')
-        config.save({ site: (f.site ?? '').trim().toLowerCase() || null, ...(channel ? { channel, channelName } : {}), intake: f.intake || null })
+        config.save({ site: (f.site ?? '').trim().toLowerCase() || null, ...(channel ? { channel, channelName } : {}), intake: f.intake || null, baseUrl: (f.baseUrl ?? '').trim() || null })
+        { const b = config.get().baseUrl; if (b) config.save({ publicUrl: b.endsWith('/') ? b : b + '/' }) }  // cleared: the next address check restores the core's
         log(`settings saved by ${by}: site ${config.get().site}, channel ${config.get().channel}, intake ${config.get().intake}`)
         engine.reconcile().catch(e => log(`reconcile: ${e.message}`))
         return back('/settings')
