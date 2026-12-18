@@ -16,6 +16,7 @@ through the local WFE. Plain Node ≥ 24, no packages: `node service/main.mjs`.
 | `config.mjs` | `AGDEV_SERVICE_DATA/config.json`: site name, channel, intake, page address |
 | `owner.mjs` | host-local command: set, replace or remove the owner's Slack binding (`owner.json`) |
 | `zip.mjs` | one ZIP for a deliverable whose files need their folders |
+| `coverage.mjs` | coverage and recovery after missed events (guild-reopen p2): recovery records per gap and channel, the optional feed (producer journal and export, trusted consumer), owner-started audits with a hard call budget |
 | `followup.mjs` | which replies reopen a completed request: the thread's completed deliveries and each requester reply's verdict (one pure function for events, thread reads, recovery and the rollout preview) |
 | `obligations.mjs` | what the owner must do, from the ledger alone: the requests listed to agdev, and whether each request's notice should be active |
 
@@ -163,6 +164,87 @@ through the local WFE. Plain Node ≥ 24, no packages: `node service/main.mjs`.
   declared one refuses the acceptance, and the page offers a retry (`POST /request/<id>/inputs/retry`).
 - **Opening a page changes nothing.** Every change is a POST.
 
+## Coverage and recovery (guild-reopen p2)
+
+Slack delivers events on a best-effort basis; a reply posted while this site was not listening may never reach it.
+**No completed thread is read on a timer, at a start, on a reconnect or because a feed is empty.** Work follows
+evidence only, in this order: stored local events, threads already queued, observations from a trusted independent
+source, then an audit the owner starts.
+
+**Records.** `gaps` stay connection facts (`started`, `ended`; a reconnect ends only the connection gap). Each gap
+gets a `recovery` record per channel this site reads when it ends (earlier membership is not known; gaps from before
+p2 are backfilled with the channels of now, marked so): `unknown` (no evidence), `covered` / `pending` / `incomplete`
+via a source, with the source's checkpoint, what is left to verify, errors and the audits that checked it. Older
+intervals stay reachable by id pages (`GET /api/coverage?before=<id>&limit=<n>`, the *All intervals* page
+`/coverage`); short reconnections are grouped on the page, each kept as a record. `recovery_items` hold each thing to
+verify (an observation, an audit finding), keyed by the change itself (team, channel, message, kind, version), so the
+same change from several observers, the socket and an audit is one item; an item is verified only after the thread
+read it belongs to was complete and classified.
+
+**Thread reads.** One row per thread (`thread_fetch`), coalesced; one page per turn, `recovery.pagesPerPass` pages per
+pass (default 10), local events drained between pages, Retry-After kept as the next try (a 429 is not a failed try),
+five failures → `failed`. A generation per read: a request or a live edit/deletion arriving while the thread is
+being read raises the wanted generation and the thread is read again afresh after it; a partial read resumes only
+with its own cursor and seen set. `incomplete` (inaccessible, vanished), `failed` and partial reads verify nothing and
+withdraw nothing; only a complete read may treat a vanished reply as deleted.
+
+**Counters.** Slack calls are counted by purpose, method and variant (first, page, retry) and kept in the ledger
+(`calls`, `GET /api/coverage` → `calls`): `live`, `reconcile:history`, `reconcile:active` (active work),
+`thread:source`, `thread:evidence`, `thread:unknown root`, `recover` / `thread:recover` (the owner's link),
+`audit`, `audit:apply` / `thread:audit`, `owner:<action>` (page actions such as accept or inputs retry), `page`.
+
+**Feed (opt-in; `config.json` → `feed`).** Standalone is the default: no feed, nothing exported, nothing read.
+
+```json
+"feed": {
+  "enabled": true,
+  "export":  { "dir": "/path/shared/read-only/to/consumers", "channels": ["C…"], "id": "agdev-x", "retainDays": 14, "retainMax": 5000 },
+  "sources": [ { "id": "agdev-y", "dir": "/path/where/agdev-y/exports", "team": "T…", "channels": ["C…"] } ]
+}
+```
+
+- *Producer* (`export`): each live reply, edit or deletion received on the socket in a listed channel is appended to
+  the journal in the receipt's transaction (replayed, reconciled and thread-read events never). An entry: per-channel
+  sequence, stream generation, team, channel, root (from the event or the local ledger; else none: an unresolved
+  reference), message, kind, version, receipt time. No text, files, tokens, owner choices or run details. The feed
+  file `<dir>/<team>-<channel>.json` is replaced atomically on each change and every minute while connected, with
+  the retained bounds (`first`, `last`), the producer's own interruptions and `published`. Retention: `retainDays`
+  and `retainMax` per channel; the earliest available sequence is `first`. The directory must be a private,
+  read-only handoff to the consumers the operator chose (an existing authenticated file share); the service exposes
+  no endpoint for it.
+- *Consumer* (`sources`): only the listed source id, team and channels, and only channels this site reads with its
+  own bot. The first read enrolls (checkpoint = the source's `last`; earlier changes unknown). Each later read
+  enqueues unseen sequences and advances the contiguous checkpoint in one transaction; holes wait, late arrivals are
+  taken, duplicates collapse; a new stream generation (reset) or a range no longer retained (expired) is recorded as
+  unverifiable. Files are checked when they change (local stat every minute) and at start and reconnect. An
+  observation already held locally costs no call; otherwise its thread is queued (`thread:source`). A gap is
+  `covered` only when the source enrolled before it, published past its end with no hole, and was not interrupted
+  itself during it. An observation only names a thread to check: decisions come from this site's own read and the
+  P1 classifier.
+- Costs: an empty feed or a reconnect costs no Slack call; each distinct affected thread costs one read (plus pages).
+
+**Audit (owner-started; `config.json` → `audit`: `{enabled, maxBudget}`, default enabled, 1000).** From an interval's
+*audit…* link or `/audit/new`: choose the channel, optionally only given roots, optionally page the channel's history
+for roots this site never stored. The page shows the interval, the evidence, the candidate roots, the estimated calls
+and the limits, from the ledger alone. Starting requires a positive whole budget; every attempt (history page, thread
+page, retry after a 429) is counted before it is sent. At the budget the audit pauses with its progress; *Continue*
+adds budget, *Cancel* stops it; a restart pauses a running audit (continue explicitly). No timer or reconnect starts
+or extends an audit. Candidates: roots whose reply metadata changed in the interval first, then kept roots newest
+first (old roots included), then roots seen only in the history; reply counts can hide edits and deletions. The
+audit opens nothing: findings (replies that would open a decision, or cannot be told) are listed with the roots
+inspected and those not inspected. *Apply selected* reads each chosen thread again with this site's own access and
+an apply budget of its own (current membership, the reply, the delivery it follows and handling elsewhere checked
+afresh); nothing accepted, executed or delivered repeats. An audit is noted on the interval's record; it never
+clears it. API: `GET /api/audits/estimate?channel=&gap=&history=1&roots=`, `POST /api/audits {channel, gap|from,to,
+history, roots, budget}`, `GET /api/audits/<id>`, `POST /api/audits/<id>/continue {budget}`, `…/cancel`,
+`…/apply {roots, budget}`.
+
+**Pause.** `feed.enabled: false` stops journaling, exporting and reading feeds (checkpoints and items are kept);
+`audit.enabled: false` refuses new audits. Live handling and recovery by link stay available.
+
+**Standalone limit.** Without a trusted source, a reply that reached no listening site is found only by naming its
+thread (recovery by link) or by an owner-started audit.
+
 ## HTTP
 
 | Route | |
@@ -185,7 +267,11 @@ through the local WFE. Plain Node ≥ 24, no packages: `node service/main.mjs`.
 | `POST /api/requests/<id>/confirm {ts, as: selection\|acknowledgement\|changes, report?}` | read a plain-language reply as one of those |
 | `GET /recover?link=…` (or `channel`, `ts`), `GET /api/recover` | recovery preview of one named thread (read-only) |
 | `POST /recover`, `POST /api/recover {link \| channel, ts}` | recover it: read again through the queue, classify, open what is still pending |
-| `GET /api/coverage` | gaps, thread reads, deliveries not applied, the rollout preview, Slack calls by purpose |
+| `GET /api/coverage?before=&limit=` | mode (standalone / source), gaps by id page with their recovery records, the separated counts (queued local events, failed processing, observations awaiting verification, unverifiable, unknown intervals), items, sources, journal, audits, thread reads, deliveries not applied, the rollout preview, Slack calls (since start, and persisted `calls`) |
+| `GET /coverage` | all intervals (paged), sources, observations, audits |
+| `GET /audit/new`, `GET /audit/<id>`, `GET /api/audits`, `GET /api/audits/estimate`, `GET /api/audits/<id>` | audit form with the estimate, an audit's progress and findings |
+| `POST /api/audits`, `POST /api/audits/<id>/continue\|cancel\|apply` | start (hard budget), continue, cancel, apply selected findings (budget) |
+| `POST /api/feed/consume` | read the trusted sources' feeds now (local files) |
 | `POST /api/requests/<id>/followup {text}` | this site, as the requester, writes a follow-up in its own request's thread |
 | `POST /posts/<key>/files/<n>/retry` | send a pending report file again |
 | `GET /health` | up, with the Slack connection, intake and owner binding |

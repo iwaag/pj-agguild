@@ -36,7 +36,7 @@ label.radio{display:block;margin:.15rem 0}label.radio input{width:auto}.tag.gues
 
 const page = (title, body) => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title><style>${CSS}</style></head><body><main><nav><a href="/">Guild requests</a><a href="/settings">Settings</a></nav>${body}</main></body></html>`
 
-export function serve({ port, engine, ledger, config, core, log, status, dataDir }) {
+export function serve({ port, engine, ledger, config, core, log, status, dataDir, coverage }) {
   let person = null
   const owner = async () => person ??= await core.person().catch(() => null) ?? 'the owner'
 
@@ -75,20 +75,90 @@ export function serve({ port, engine, ledger, config, core, log, status, dataDir
       ${coverageHtml()}`)
   }
 
-  // guild-reopen p1: where this site may have missed a reply, and the targeted recovery of one named thread.
-  const coverageHtml = () => {
-    const gaps = ledger.gaps(14), fetches = ledger.threadFetches(), failed = ledger.failedEvents()
+  // guild-reopen p1, p2: where this site may have missed a reply, what evidence covers it, and the owner's recovery
+  // controls (a named thread, an audit with a hard budget). Short interruptions are grouped; each stays a record.
+  const dur = g => { const ms = Date.parse(g.ended ?? new Date().toISOString()) - Date.parse(g.started); return ms < 120_000 ? `${Math.round(ms / 1000)} s` : ms < 7200_000 ? `${Math.round(ms / 60_000)} min` : `${(ms / 3600_000).toFixed(1)} h` }
+  const recState = rs => rs.map(r => `<span class="tag" title="${esc(r.error ?? '')}">${esc(r.channel)}: ${esc(r.state)}${r.source ? ` via ${esc(r.source)}` : ''}${r.pending ? ` · ${r.pending} to verify` : ''}${r.checked?.length ? ` · audited ${r.checked.map(c => `#${c.audit} ${c.inspected}/${c.of}`).join(', ')}` : ''}</span>`).join(' ')
+  const gapTable = gaps => {
+    // group consecutive short disconnections (under two minutes) of a day; longer ones and stops stand alone
+    const out = []
+    for (const g of gaps) {
+      const short = g.kind === 'disconnected' && g.ended && Date.parse(g.ended) - Date.parse(g.started) < 120_000
+      const day = (g.started ?? '').slice(0, 10)
+      const last = out.at(-1)
+      if (short && last?.short && last.day === day) last.gaps.push(g)
+      else out.push({ short, day, gaps: [g] })
+    }
+    return `<table>${out.map(x => x.short && x.gaps.length > 1
+      ? `<tr><td class="mut" style="white-space:nowrap">${esc(x.day)}</td><td><details><summary>${x.gaps.length} short reconnections (${x.gaps.map(dur).join(', ')}) · ${recState(x.gaps.flatMap(g => g.recovery ?? []).filter((r, i, a) => a.findIndex(y => y.channel === r.channel && y.state === r.state) === i))}</summary><table>${x.gaps.map(g => `<tr><td class="mut">#${g.id} ${when(g.started)}</td><td>${dur(g)} ${recState(g.recovery ?? [])} <a href="/audit/new?gap=${g.id}">audit…</a></td></tr>`).join('')}</table></details></td></tr>`
+      : x.gaps.map(g => `<tr><td class="mut" style="white-space:nowrap">#${g.id} ${when(g.started)} – ${g.ended ? when(g.ended) : 'now'}</td><td>${esc(g.kind)} · ${dur(g)}${g.detail ? ` <span class="mut">${esc(g.detail)}</span>` : ''}<div>${recState(g.recovery ?? [])} ${g.ended ? `<a href="/audit/new?gap=${g.id}">audit…</a>` : ''}</div></td></tr>`).join('')).join('')}</table>`
+  }
+  const coverageHtml = ({ full = false, before = null } = {}) => {
+    const fetches = ledger.threadFetches(), failed = ledger.failedEvents()
+    const sum = coverage.summary({ before, limit: full ? 100 : 30 })
     let mig = null
     try { mig = JSON.parse(ledger.get('fu_migration') ?? 'null') } catch { /* none */ }
     const open = (mig?.candidates ?? []).filter(x => !ledger.followupByReply(x.channel, x.reply))
-    const dur = g => { const ms = Date.parse(g.ended ?? new Date().toISOString()) - Date.parse(g.started); return ms < 120_000 ? `${Math.round(ms / 1000)} s` : ms < 7200_000 ? `${Math.round(ms / 60_000)} min` : `${(ms / 3600_000).toFixed(1)} h` }
+    const sep_ = sum.separated
+    const items = ledger.items("state NOT IN ('verified','accounted')")
     return `<h2 id="coverage">Coverage and recovery</h2><div class="card">
-      <div class="mut">Replies reach this site through Slack's events. Slack delivers them on a best-effort basis, and nothing here reads completed threads on a schedule, so a reply posted to a completed request while this site was not listening is found only when you name its thread below. Recovery is not guaranteed for a thread nobody names.</div>
+      <div class="mut">Replies reach this site through Slack's events, delivered on a best-effort basis. Nothing here reads completed threads on a schedule, at a restart or a reconnect. ${sum.mode === 'standalone' ? '<b>Standalone:</b> no independent source is configured, so a reply posted to a completed request while this site was not listening is found only when you name its thread or start an audit below.' : 'An independent source reports thread changes it observed; this site verifies each with its own Slack access. Intervals the source did not cover stay unknown.'}</div>
+      <div style="margin-top:.4rem">Local events queued <b>${sep_.queuedLocalEvents}</b> · failed processing <b>${sep_.failedProcessing}</b> · observations awaiting verification <b>${sep_.awaitingVerification}</b>${sep_.oldestAwaiting ? ` (oldest ${when(sep_.oldestAwaiting)})` : ''} · unverifiable <b>${sep_.unverifiable}</b> · intervals with unknown coverage <b>${sep_.unknownIntervals}</b></div>
       <form method="get" action="/recover" class="row" style="margin-top:.5rem"><input name="link" placeholder="Slack link of the reply or the request (Copy link)" style="max-width:36rem"><button>Preview recovery</button></form>
       ${open.length ? `<div style="margin-top:.6rem"><b>Kept here before follow-ups existed</b> <span class="mut">(rollout preview ${when(mig.at)}; read from this ledger only)</span><ul>${open.map(x => `<li>${esc(x.text)} <span class="mut">· ${esc(x.verdict)} · reply ${esc(x.reply)}</span> <a href="/recover?channel=${enc(x.channel)}&ts=${enc(x.root)}">preview recovery</a></li>`).join('')}</ul></div>` : ''}
-      ${fetches.length ? `<div style="margin-top:.6rem"><b>Threads read again</b><table>${fetches.map(t => `<tr><td class="mut">${when(t.updated)}</td><td>${esc(t.channel)} ${esc(t.root_ts)} · ${esc(t.reason)} · <b>${esc(t.state)}</b>${t.pages ? ` · ${t.pages} page(s)` : ''}${t.attempts ? ` · ${t.attempts} tr${t.attempts > 1 ? 'ies' : 'y'}` : ''}${t.error ? ` <span class="err">${esc(t.error)}</span>` : ''}</td></tr>`).join('')}</table></div>` : ''}
+      ${sum.sources.length ? `<div style="margin-top:.6rem"><b>Independent sources</b><table>${sum.sources.map(c => `<tr><td>${esc(c.source)} · ${esc(c.channel)}</td><td>checkpoint ${c.checkpoint}${c.last != null ? ` of ${c.last}` : ''} · enrolled ${when(c.enrolled_at)} · covered until ${c.covered_until ? when(c.covered_until) : '—'}${c.lag_s != null ? ` · published ${c.lag_s} s ago` : ''}${c.error ? ` <span class="err">${esc(c.error)}</span>` : ''}${(c.issues?.events ?? []).filter(e => e.kind !== 'enrolled').slice(-3).map(e => `<div class="mut">${when(e.at)} ${esc(e.kind)}: ${esc(e.detail)}</div>`).join('')}</td></tr>`).join('')}</table></div>` : ''}
+      ${items.length ? `<div style="margin-top:.6rem"><b>Observations not yet verified</b><table>${items.slice(0, 30).map(i => `<tr><td class="mut">${when(i.observed ?? i.created)}</td><td>${esc(i.kind)} ${esc(i.ts ?? '')} in ${esc(i.channel)} ${esc(i.root_ts ?? '(root unknown)')} · ${esc(i.source)}${i.sources > 1 ? ` (+${i.sources - 1})` : ''} · <b>${esc(i.state)}</b>${i.detail ? ` <span class="mut">${esc(i.detail)}</span>` : ''}</td></tr>`).join('')}</table></div>` : ''}
+      ${fetches.length ? `<div style="margin-top:.6rem"><b>Threads read again</b><table>${fetches.map(t => `<tr><td class="mut">${when(t.updated)}</td><td>${esc(t.channel)} ${esc(t.root_ts)} · ${esc(t.reason)} · <b>${esc(t.state)}</b>${t.pages ? ` · ${t.pages} page(s)` : ''}${t.attempts ? ` · ${t.attempts} tr${t.attempts > 1 ? 'ies' : 'y'}` : ''}${t.gen > (t.read_gen ?? 0) && t.state !== 'queued' ? ` · newer change pending (g${t.gen})` : ''}${t.hold ? ` · held by ${esc(t.hold)}` : ''}${t.error ? ` <span class="err">${esc(t.error)}</span>` : ''}</td></tr>`).join('')}</table></div>` : ''}
       ${failed.length ? `<div style="margin-top:.6rem" class="err"><b>Deliveries not applied</b><table>${failed.map(e => `<tr><td class="mut">${when(e.received)}</td><td>${esc(e.event_key)} · ${e.attempts} tr${e.attempts === 1 ? 'y' : 'ies'}: ${esc(e.error)}</td></tr>`).join('')}</table></div>` : ''}
-      <div style="margin-top:.6rem"><b>Intervals with uncertain coverage</b> <span class="mut">(last 14 days)</span>${gaps.length ? `<table>${gaps.slice(0, 30).map(g => `<tr><td class="mut" style="white-space:nowrap">${when(g.started)} – ${g.ended ? when(g.ended) : 'now'}</td><td>${esc(g.kind)} · ${dur(g)}${g.detail ? ` <span class="mut">${esc(g.detail)}</span>` : ''}</td></tr>`).join('')}</table>${gaps.length > 30 ? `<div class="mut">… ${gaps.length - 30} more (GET /api/coverage)</div>` : ''}` : '<div class="mut">None recorded.</div>'}</div></div>`
+      ${sum.audits.length ? `<div style="margin-top:.6rem"><b>Audits</b><table>${sum.audits.map(a => `<tr><td><a href="/audit/${a.id}">#${a.id}</a> ${esc(a.channel)}</td><td>${esc(a.state)} · ${a.used}/${a.budget} calls · ${a.inspected}/${a.candidates} roots · ${a.findings} finding(s)${a.error ? ` <span class="mut">${esc(a.error)}</span>` : ''}</td></tr>`).join('')}</table></div>` : ''}
+      <div style="margin-top:.6rem"><b>Intervals with uncertain coverage</b> <span class="mut">(connection facts; per channel: what covers them. A reconnect ends only the connection gap.${full ? '' : ' <a href="/coverage">All intervals</a>'} · <a href="/audit/new?channel=${enc(config.get().channel ?? '')}">Audit a channel…</a>)</span>
+        ${sum.gaps.length ? gapTable(sum.gaps) : '<div class="mut">None recorded.</div>'}
+        ${sum.next ? `<div><a href="/coverage?before=${sum.next}">Older intervals</a></div>` : ''}
+        <div class="mut">Channel membership before a gap was recorded is not known; a channel this site has left is not listed.</div></div></div>`
+  }
+
+  // The audit form: scope, evidence, estimate and limits before anything is read; a hard budget is required.
+  const auditNewPage = q => {
+    const gap = q.get('gap'), g = gap ? ledger.gap(Number(gap)) : null
+    const channel = q.get('channel') || config.get().channel
+    const history = q.get('history') === '1'
+    const roots = (q.get('roots') ?? '').split(/[\s,]+/).filter(Boolean)
+    let est, err = null
+    try { est = coverage.estimate({ channel, gap, history, roots: roots.length ? roots : null }) } catch (e) { err = e.message }
+    const chans = [config.get().channel, ...engine.guestChannels.keys()].filter(Boolean)
+    const form = `<form method="get" action="/audit/new" class="card"><div class="row"><label>Channel <select name="channel">${chans.map(c => `<option value="${esc(c)}"${c === channel ? ' selected' : ''}>${esc(c === config.get().channel ? `#${config.get().channelName ?? c}` : `#${engine.guestChannels.get(c) ?? c}`)}</option>`).join('')}</select></label>${gap ? `<input type="hidden" name="gap" value="${esc(gap)}">` : ''}
+      <label class="radio"><input type="checkbox" name="history" value="1"${history ? ' checked' : ''}> also page the channel's history for roots not kept here</label></div>
+      <input name="roots" placeholder="optional: only these root timestamps (space separated)" value="${esc(roots.join(' '))}"><div class="row" style="margin-top:.4rem"><button>Estimate</button></div></form>`
+    if (err) return page('Audit', `<h1>Audit</h1>${form}<p class="err">${esc(err)}</p>`)
+    return page('Audit', `<h1>Audit${g ? ` of interval #${g.id}` : ''}</h1>${form}<div class="card">
+      <div>Interval: ${est.from ? when(est.from) : 'any'} – ${est.to ? when(est.to) : 'now'} · channel ${esc(est.channel)}</div>
+      <div>Gaps in it: ${est.gaps.map(x => `#${x.id} ${esc(x.kind)} (${esc(x.rstate ?? 'no record')}${x.source ? ` via ${esc(x.source)}` : ''})`).join(', ') || 'none'}</div>
+      <div>Evidence: ${est.evidence.localEvents} local events queued; sources ${est.evidence.sources.map(x => `${esc(x.source)} (covered until ${x.covered_until ? when(x.covered_until) : '—'})`).join(', ') || 'none'}; observations ${est.evidence.items.map(x => `${x.n} ${esc(x.state)}`).join(', ') || 'none'}</div>
+      <div><b>${est.candidates}</b> root(s) to inspect${est.history ? ' plus those found in the history' : ''} (${est.rootsKept} kept here) · estimated <b>${est.estimate.calls}</b> call(s): ${est.estimate.historyPages} history page(s), ${est.estimate.threadPages} thread page(s); ${esc(est.estimate.note)}</div>
+      <ul class="mut">${est.limits.map(l => `<li>${esc(l)}</li>`).join('')}</ul>
+      <form method="post" action="/api/audits"><input type="hidden" name="channel" value="${esc(est.channel)}">${gap ? `<input type="hidden" name="gap" value="${esc(gap)}">` : ''}<input type="hidden" name="history" value="${est.history ? '1' : ''}"><input type="hidden" name="roots" value="${esc(roots.join(' '))}">
+        <div class="row"><label>Hard call budget (every attempt counts: discovery, pages, retries) <input name="budget" type="number" min="1" step="1" required style="max-width:8rem" value="${Math.min(est.estimate.calls + 2, coverage.auditCfg.maxBudget)}"></label><button class="primary">Start the audit (preview only)</button></div>
+        <div class="mut">The audit stops at the budget and can be continued or cancelled. It opens nothing: findings are listed, and you apply the ones you select.</div></form></div>`)
+  }
+  const auditPage = id => {
+    const a = coverage.audit(id)
+    const insp = a.progress.inspected ?? []
+    const unchecked = (a.progress.candidates ?? []).filter(c => !insp.some(i => i.root === c.ts))
+    const byRoot = new Map()
+    for (const f of a.findings) { if (!byRoot.has(f.root)) byRoot.set(f.root, []); byRoot.get(f.root).push(f) }
+    return page(`Audit #${a.id}`, `<h1>Audit #${a.id} · ${esc(a.channel)}</h1><div class="card">
+      <div><b>${esc(a.state)}</b> · ${a.used}/${a.budget} calls · phase ${esc(a.progress.phase)} · ${insp.length}/${(a.progress.candidates ?? []).length} roots inspected${a.error ? ` · <span class="mut">${esc(a.error)}</span>` : ''}</div>
+      <div class="mut">Scope: ${a.scope.from ? when(a.scope.from) : 'any'} – ${a.scope.to ? when(a.scope.to) : 'now'}${a.scope.history ? ' · channel history paged' : ''}${a.scope.roots ? ` · roots ${esc(a.scope.roots.join(' '))}` : ''} · started by ${esc(a.by ?? '?')} ${when(a.created)}</div>
+      ${a.state === 'paused' ? `<form method="post" action="/audit/${a.id}/continue" class="row"><label>More calls <input name="budget" type="number" min="1" step="1" required style="max-width:8rem"></label><button>Continue</button></form>` : ''}
+      ${['running', 'paused'].includes(a.state) ? `<form method="post" action="/audit/${a.id}/cancel"><button>Cancel</button></form>` : ''}
+      <h3 style="margin-top:.6rem">Findings (nothing opened yet)</h3>
+      ${byRoot.size ? `<form method="post" action="/audit/${a.id}/apply"><table>${[...byRoot].map(([root, fs]) => `<tr><td><label><input type="checkbox" name="roots" value="${esc(root)}" style="width:auto"> ${esc(root)}</label>${fs[0].request ? ` <a href="/request/${enc(fs[0].request)}">request</a>` : ' <span class="mut">not kept here</span>'}</td><td>${fs.map(f => `<div>${slackTime(f.reply)} ${esc(f.text)} <span class="mut">${f.opens ? `would open a decision (after ${esc(f.prior?.site ?? '?')}'s delivery)` : esc(f.why)}</span></div>`).join('')}</td></tr>`).join('')}</table>
+        <div class="row"><label>Apply budget <input name="budget" type="number" min="1" step="1" required style="max-width:8rem" value="${byRoot.size * 2 + 1}"></label><button class="primary">Apply selected</button></div>
+        <div class="mut">Each selected thread is read again with this site's own access; current membership, the reply, the delivery it follows and any handling by another site are checked again. Nothing accepted, executed or delivered repeats.</div></form>` : '<div class="mut">None so far.</div>'}
+      ${a.apply ? `<h3>Applied (${a.apply.used}/${a.apply.budget} calls)</h3><table>${a.apply.results.map(r => `<tr><td>${esc(r.root)}</td><td>${esc(r.result)}${(r.replies ?? []).map(x => `<div class="mut">${esc(x.reply)}: ${esc(x.result)}</div>`).join('')}</td></tr>`).join('')}</table>` : ''}
+      <h3>Inspected</h3><table>${insp.map(i => `<tr><td>${esc(i.root)}</td><td>${i.pages} page(s), ${i.messages} message(s)${i.error ? ` <span class="err">${esc(i.error)}</span>` : ''} · ${i.findings} finding(s)</td></tr>`).join('') || '<tr><td class="mut">none yet</td></tr>'}</table>
+      ${unchecked.length ? `<h3>Not inspected (${unchecked.length})</h3><div class="mut">${unchecked.slice(0, 200).map(c => esc(c.ts)).join(' ')}${unchecked.length > 200 ? ' …' : ''}</div>` : ''}
+      </div><p><a href="/#coverage">Back to coverage</a></p>`)
   }
 
   // The recovery preview of one thread: what the same classifier finds, before anything is written.
@@ -283,7 +353,9 @@ export function serve({ port, engine, ledger, config, core, log, status, dataDir
   const html = (res, code, body) => { res.writeHead(code, { 'content-type': 'text/html; charset=utf-8' }); res.end(body) }
   const readBody = req => new Promise((ok, no) => { let b = ''; req.on('data', d => { b += d; if (b.length > 512 * 1024) no(new Error('too large')) }); req.on('end', () => ok(b)) })
 
-  const server = createServer(async (req, res) => {
+  // guild-reopen p2: Slack calls made for a page action are counted under owner:<action> (not 'other').
+  const server = createServer((req, res) => engine.slack.as(req.method === 'POST' ? `owner:${(req.url ?? '').split('?')[0].split('/').filter(Boolean).slice(-1)[0] ?? '-'}` : 'page', () => handle(req, res)))
+  const handle = async (req, res) => {
     const url = new URL(req.url, 'http://x')
     const p = url.pathname.replace(/\/+$/, '') || '/'
     const wantsJson = (req.headers.accept ?? '').includes('application/json') || (req.headers['content-type'] ?? '').includes('application/json')
@@ -301,7 +373,16 @@ export function serve({ port, engine, ledger, config, core, log, status, dataDir
         if (p === '/api/notices/reconcile') return json(res, 200, await engine.reconcileNotices())
         if (p === '/recover') return html(res, 200, await recoverPage(url.searchParams))
         if (p === '/api/recover') return json(res, 200, await engine.recover({ link: url.searchParams.get('link'), channel: url.searchParams.get('channel'), ts: url.searchParams.get('ts'), apply: false }))
-        if (p === '/api/coverage') return json(res, 200, { gaps: ledger.gaps(14), threads: ledger.threadFetches(), failedEvents: ledger.failedEvents(), migration: JSON.parse(ledger.get('fu_migration') ?? 'null'), slack: engine.slack.calls(), note: 'Replies to completed threads are never read on a schedule; a reply missed in a gap is found only by naming its thread (POST /api/recover).' })
+        if (p === '/api/coverage') {
+          const sum = coverage.summary({ before: url.searchParams.get('before'), limit: Math.min(Number(url.searchParams.get('limit') ?? 50) || 50, 500) })
+          return json(res, 200, { ...sum, threads: ledger.threadFetches(), failedEvents: ledger.failedEvents(), migration: JSON.parse(ledger.get('fu_migration') ?? 'null'), slack: engine.slack.calls(), calls: ledger.callCounts(),
+            note: sum.mode === 'standalone' ? 'Standalone: completed threads are never read on a schedule, at a restart or a reconnect; a reply missed in a gap is found only by naming its thread (POST /api/recover) or by an owner-started audit with a hard budget (POST /api/audits).' : 'Observations from the configured independent source are verified with this site\'s own Slack access; intervals it did not cover stay unknown.' })
+        }
+        if (p === '/coverage') return html(res, 200, page('Coverage', `<h1>Coverage and recovery</h1>${coverageHtml({ full: true, before: url.searchParams.get('before') })}`))
+        if (p === '/audit/new') return html(res, 200, auditNewPage(url.searchParams))
+        if (p === '/api/audits') return json(res, 200, { audits: coverage.audits(50) })
+        if (p === '/api/audits/estimate') return json(res, 200, coverage.estimate({ channel: url.searchParams.get('channel'), gap: url.searchParams.get('gap'), from: url.searchParams.get('from'), to: url.searchParams.get('to'), history: url.searchParams.get('history') === '1', roots: url.searchParams.get('roots')?.split(/[\s,]+/).filter(Boolean) || null }))
+        { const m = /^\/(api\/)?audits?\/(\d+)$/.exec(p); if (m) return m[1] ? json(res, 200, coverage.audit(m[2])) : html(res, 200, auditPage(m[2])) }
         if (p === '/api/guests') return json(res, 200, { channels: [...engine.guestChannels].map(([id, name]) => ({ id, name })) })
         let m
         if ((m = /^\/api\/requests\/([^/]+)\/citation$/.exec(p))) return json(res, 200, engine.citation(decodeURIComponent(m[1]), url.searchParams.get('revision')))
@@ -327,6 +408,7 @@ export function serve({ port, engine, ledger, config, core, log, status, dataDir
       const form = new URLSearchParams((req.headers['content-type'] ?? '').includes('application/json') ? '' : raw)
       const by = f.by ?? await owner()
       const back = (to, body) => wantsJson ? json(res, 200, body ?? { ok: true }) : (res.writeHead(303, { location: to }), res.end())
+      let m0
       if (p === '/settings') {
         const [channel, channelName] = (f.channel ?? '').split('|')
         config.save({ site: (f.site ?? '').trim().toLowerCase() || null, ...(channel ? { channel, channelName } : {}), intake: f.intake || null, baseUrl: (f.baseUrl ?? '').trim() || null })
@@ -336,6 +418,21 @@ export function serve({ port, engine, ledger, config, core, log, status, dataDir
         return back('/settings')
       }
       if (p === '/api/notices/reconcile') return json(res, 200, await engine.reconcileNotices({ apply: true }))
+      // guild-reopen p2: owner-initiated audits (hard budget), explicit feed reads
+      if (p === '/api/audits') {
+        const roots = Array.isArray(f.roots) ? f.roots : (f.roots ?? '').split(/[\s,]+/).filter(Boolean)
+        const a = coverage.startAudit({ channel: f.channel, gap: f.gap || null, from: f.from || null, to: f.to || null, history: f.history === true || f.history === '1', roots: roots.length ? roots : null, budget: f.budget, by })
+        log(`audit #${a.id} started by ${by}: ${a.channel}, budget ${a.budget}`)
+        return back(`/audit/${a.id}`, { audit: a })
+      }
+      if ((m0 = /^\/(?:api\/)?audits?\/(\d+)\/(continue|cancel|apply)$/.exec(p))) {
+        const id = m0[1]
+        if (m0[2] === 'continue') return back(`/audit/${id}`, { audit: coverage.continueAudit(id, { budget: f.budget, by }) })
+        if (m0[2] === 'cancel') return back(`/audit/${id}`, { audit: coverage.cancelAudit(id) })
+        const roots = Array.isArray(f.roots) ? f.roots : form.getAll('roots').length ? form.getAll('roots') : (f.roots ?? '').split(/[\s,]+/).filter(Boolean)
+        return back(`/audit/${id}`, { audit: await coverage.applyAudit(id, { roots, budget: f.budget, by }) })
+      }
+      if (p === '/api/feed/consume') return json(res, 200, coverage.consume())
       if (p === '/recover' || p === '/api/recover') {
         const out = await engine.recover({ link: f.link, channel: f.channel, ts: f.ts, apply: true, by })
         return back(out.followups?.length ? `/request/${enc(out.followups.at(-1).id)}` : out.request ? `/request/${enc(out.request)}` : '/#coverage', out)
@@ -368,7 +465,7 @@ export function serve({ port, engine, ledger, config, core, log, status, dataDir
       if (code >= 500) log(`${req.method} ${p}: ${e.stack ?? e.message}`)
       return wantsJson ? json(res, code, { error: e.message }) : html(res, code, page('Not done', `<p class="err">${esc(e.message)}</p><p><a href="javascript:history.back()">Back</a></p>`))
     }
-  })
+  }
   server.listen(port, '0.0.0.0', () => log(`pages on port ${port}`))
   return server
 }

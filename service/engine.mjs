@@ -88,7 +88,15 @@ export class Engine {
   async envelope(env) {
     const ev = env.payload?.event
     const key = env.payload?.event_id ?? `env:${env.envelope_id}`
-    this.ledger.storeEvent(key, 'socket', { team: env.payload?.team_id, event: ev ?? null })
+    // guild-reopen p2: the receipt and its journal entry (when this site exports a feed) are one transaction; a live
+    // edit or deletion in a thread being read asks for a fresh read after it.
+    this.ledger.tx(() => {
+      if (this.ledger.storeEvent(key, 'socket', { team: env.payload?.team_id, event: ev ?? null })) this.coverage?.observe(ev, env.payload?.team_id)
+    })
+    if (ev?.type === 'message' && ['message_changed', 'message_deleted'].includes(ev.subtype)) {
+      const root = ev.message?.thread_ts ?? ev.previous_message?.thread_ts ?? this.ledger.message(ev.channel, ev.deleted_ts ?? ev.message?.ts)?.thread_ts
+      if (root) this.ledger.bumpThread(ev.channel, root)
+    }
     queueMicrotask(() => this.drain())
   }
 
@@ -597,46 +605,83 @@ export class Engine {
   }
 
   // ---- reading one thread again: queued, coalesced, paginated, resumable ---------------------------------------
-  async fetchThreads() {
-    for (const t of this.ledger.dueThreads()) await this.fetchThread(t.channel, t.root_ts)
+  // guild-reopen p2: one page per turn, a page budget per pass (recovery.pagesPerPass), local evidence drained between
+  // pages (live decisions first), Retry-After kept as the row's next try (no in-call sleeping), a generation per read
+  // (an edit or deletion after its page was read is verified by a fresh read after it), progress kept through restarts.
+  // Purposes: thread:<reason> (source, audit, recover, evidence, unknown root), retries counted apart.
+  async fetchThreads({ pages = this.config.get().recovery?.pagesPerPass ?? 10 } = {}) {
+    if (this._pumping) return this._pumping
+    this._pumping = (async () => {
+      let left = pages
+      while (left > 0) {
+        const due = this.ledger.dueThreads(20)
+        if (!due.length) break
+        for (const t of due) {
+          if (left-- <= 0) break
+          await this.drain()
+          await this.fetchPage(t.channel, t.root_ts)
+        }
+      }
+      await this.drain()
+    })().finally(() => { this._pumping = null })
+    return this._pumping
   }
-  fetchThread(channel, root) {
+  // Read one thread to its end (pages within the given budget object, else unbounded: recovery by link, an apply).
+  async fetchThread(channel, root, { budget = null } = {}) {
+    for (let i = 0; i < 1000; i++) {
+      const t = this.ledger.thread_(channel, root)
+      if (!t || !['queued', 'fetching'].includes(t.state) || Date.parse(t.next_at) > Date.now()) break
+      if (budget && budget.left <= 0) break
+      if (budget) budget.left--
+      await this.fetchPage(channel, root)
+    }
+    await this.drain()
+    return this.ledger.thread_(channel, root)
+  }
+  fetchPage(channel, root) {
     const key = `${channel}:${root}`
     if (this.fetching.has(key)) return this.fetching.get(key)
-    const p = this.slack.as(`thread:${this.ledger.thread_(channel, root)?.reason ?? '?'}`, () => this._fetchThread(channel, root)).finally(() => this.fetching.delete(key))
+    const t = this.ledger.thread_(channel, root)
+    const p = this.slack.as(`thread:${t?.reason ?? '?'}`, () => this._fetchPage(channel, root)).finally(() => this.fetching.delete(key))
     this.fetching.set(key, p)
     return p
   }
   fetching = new Map()
-  async _fetchThread(channel, root) {
+  async _fetchPage(channel, root) {
     const t = this.ledger.thread_(channel, root)
     if (!t || !['queued', 'fetching'].includes(t.state)) return t
-    this.ledger.updateThread(channel, root, { state: 'fetching' })
-    let cursor = t.cursor, pages = t.pages, seen = JSON.parse(t.result ?? '{}').seen ?? []
+    // A partial read resumes only with its own cursor and seen set; anything else starts afresh for the wanted generation.
+    const prog = JSON.parse(t.progress ?? 'null')
+    const resume = t.state === 'fetching' && t.cursor && prog && prog.gen === t.read_gen
+    const gen = resume ? t.read_gen : t.gen
+    let cursor = resume ? t.cursor : null, pages = resume ? t.pages : 0, seen = resume ? prog.seen : []
+    if (!resume) this.ledger.updateThread(channel, root, { state: 'fetching', read_gen: gen, cursor: null, pages: 0, progress: JSON.stringify({ gen, seen: [] }) })
     try {
-      for (;;) {
-        const j = await this.slack.call('conversations.replies', { channel, ts: root, limit: 200, cursor: cursor ?? undefined, include_all_metadata: true })
-        const msgs = (j.messages ?? []).sort((a, b) => tsNum(a.ts) - tsNum(b.ts))
-        seen = [...new Set([...seen, ...msgs.map(m => m.ts)])]
-        cursor = j.response_metadata?.next_cursor || null
-        pages++
-        this.ledger.tx(() => {
-          for (const m of msgs) this.ledger.storeEvent(`thr:${channel}:${m.ts}:${m.edited?.ts ?? ''}:${m.files?.length ?? 0}`, 'thread', { event: { ...m, type: 'message', channel, __thread: true } })
-          if (!cursor) this.ledger.storeEvent(`thrdone:${channel}:${root}:${Date.now()}`, 'thread', { event: { type: 'agguild_thread', channel, root, seen, reason: t.reason } })
-          this.ledger.updateThread(channel, root, { cursor, pages, result: JSON.stringify({ seen }), ...(cursor ? {} : { state: 'done', error: null }) })
-        })
-        if (!cursor) break
-      }
+      const j = await this.slack.call('conversations.replies', { channel, ts: root, limit: 200, cursor: cursor ?? undefined, include_all_metadata: true }, { retry: false })
+      const msgs = (j.messages ?? []).sort((a, b) => tsNum(a.ts) - tsNum(b.ts))
+      seen = [...new Set([...seen, ...msgs.map(m => m.ts)])]
+      cursor = j.response_metadata?.next_cursor || null
+      pages++
+      this.ledger.tx(() => {
+        for (const m of msgs) this.ledger.storeEvent(`thr:${channel}:${m.ts}:${m.edited?.ts ?? ''}:${m.files?.length ?? 0}`, 'thread', { event: { ...m, type: 'message', channel, __thread: true } })
+        // complete: 'read' until the completion event is applied and classified (then 'done' and the items verified)
+        if (!cursor) this.ledger.storeEvent(`thrdone:${channel}:${root}:${gen}:${Date.now()}`, 'thread', { event: { type: 'agguild_thread', channel, root, seen, reason: t.reason, gen } })
+        this.ledger.updateThread(channel, root, { cursor, pages, attempts: 0, next_at: now(), progress: JSON.stringify({ gen, seen }), ...(cursor ? {} : { state: 'read', error: null }) })
+      })
     } catch (e) {
-      if (['thread_not_found', 'channel_not_found', 'not_in_channel'].includes(e.slack)) this.ledger.updateThread(channel, root, { state: 'done', result: JSON.stringify({ gone: e.slack }), error: e.message })
-      else {
-        const attempts = t.attempts + 1
+      if (['thread_not_found', 'channel_not_found', 'not_in_channel', 'missing_scope', 'access_denied'].includes(e.slack)) {
+        // inaccessible or vanished: visibly incomplete; nothing is withdrawn on it
+        this.ledger.updateThread(channel, root, { state: 'incomplete', result: JSON.stringify({ gone: e.slack }), error: e.message, progress: null })
+        this.ledger.failItems(channel, root, `the thread could not be read: ${e.slack}`)
+      } else {
+        const limited = e.slack === 'ratelimited' || e.retryAfter
+        const attempts = t.attempts + (limited ? 0 : 1)
         const wait = (e.retryAfter ?? 30 * 2 ** attempts) * 1000
-        this.ledger.updateThread(channel, root, attempts >= 5 ? { state: 'failed', attempts, error: e.message } : { state: 'queued', attempts, error: e.message, next_at: new Date(Date.now() + wait).toISOString() })
-        this.log(`thread ${channel} ${root}: ${e.message}${attempts >= 5 ? ' (given up: on the page)' : ' (retried)'}`)
+        if (attempts >= 5) { this.ledger.updateThread(channel, root, { state: 'failed', attempts, error: e.message }); this.ledger.failItems(channel, root, `gave up after ${attempts} tries: ${e.message}`) }
+        else this.ledger.updateThread(channel, root, { attempts, error: e.message, next_at: new Date(Date.now() + wait).toISOString() })
+        this.log(`thread ${channel} ${root}: ${e.message}${attempts >= 5 ? ' (given up: on the page)' : ` (next try in ${Math.round(wait / 1000)} s)`}`)
       }
     }
-    await this.drain()
     return this.ledger.thread_(channel, root)
   }
 
@@ -662,12 +707,24 @@ export class Engine {
     const { channel, root, seen } = ev
     let r = this.ledger.requestByRoot(channel, root)
     if (!r) r = await this.adoptRoot(channel, root)
-    const summary = { request: r?.id ?? null, reason: ev.reason, messages: seen.length }
+    const summary = { request: r?.id ?? null, reason: ev.reason, messages: seen.length, gen: ev.gen ?? null }
     if (r) {
       for (const f of this.ledger.followups(r.id)) if (!seen.includes(f.reply_ts) && !this.ledger.message(channel, f.reply_ts)?.deleted) await this.deleted(channel, f.reply_ts)
       Object.assign(summary, await this.classifyThread(r, { fetched: true }))
     }
-    this.ledger.updateThread(channel, root, { result: JSON.stringify(summary) })
+    // Classified: only now are the items this read was for verified. A generation wanted after it reads afresh.
+    const t = this.ledger.thread_(channel, root)
+    const gen = ev.gen ?? t?.read_gen ?? 0
+    summary.verified = this.ledger.verifyItems(channel, root, gen)
+    if (t && t.state === 'read' && (t.read_gen ?? 0) === gen) {
+      this.ledger.updateThread(channel, root, { state: 'done', verified_gen: gen, result: JSON.stringify(summary), progress: null })
+      if (t.gen > gen) {
+        this.ledger.queueThread(channel, root, t.reason)
+        if (r) this.ledger.log(r.id, `a change arrived while this thread was being read: read again (generation ${t.gen})`)
+        queueMicrotask(() => this.fetchThreads().catch(e => this.log(`threads: ${e.message}`)))
+      }
+    } else if (t) this.ledger.updateThread(channel, root, { result: JSON.stringify(summary) })
+    this.onVerified?.(channel, root)
     return summary
   }
 
@@ -709,26 +766,11 @@ export class Engine {
     if (!ref.root && msgs[0] && msgs[0].ts !== rootTs) msgs = await read(rootTs)
     const rootMsg = msgs.find(x => x.ts === rootTs)
     if (!rootMsg) throw fail(404, 'the root of that thread is not readable')
-    let r = this.ledger.requestByRoot(ref.channel, rootTs)
-    const g = this.isGuestChannel(ref.channel)
-    if (!r) {
-      if ((rootMsg.user ?? rootMsg.bot_id) === this.me.user) throw fail(409, "this site's own post: its replies are answered on its own request page")
-      const parsed = rootOf(rootMsg.text ?? '', { myBotUser: g ? null : this.me.user, mySite: this.site })
-      if (g && parsed.to && parsed.to !== this.site) throw fail(409, `that request is addressed to ${parsed.to}`)
-      r = { id: null, direction: 'in', author: rootMsg.user ?? rootMsg.bot_id, mode: g ? 'guest' : parsed.mode, guest: g ? 'guest' : null, to_site: parsed.to, channel: ref.channel, root_ts: rootTs }
-    }
-    const view = msgs.filter(x => x.ts !== rootTs).map(viewOf).sort((a, b) => tsNum(a.ts) - tsNum(b.ts))
-    const c = classify(r, view)
-    const el = r.id ? this.eligibleFor(r) : { ok: true }
-    const replies = c.replies.filter(x => x.followup || !['not the requester'].includes(x.why)).map(x => {
-      const existing = this.ledger.followupByReply(ref.channel, x.ts)
-      return { reply: x.ts, followup: x.followup, why: x.why ?? null, text: short(view.find(v => v.ts === x.ts)?.text, 200), prior: x.prior ? { site: x.prior.site, completed: x.prior.ts, report: x.prior.report_ts, files: x.prior.files.map(f => f.name) } : null,
-        handled: x.handled, existing: existing ? { id: existing.id, state: this.ledger.self(existing.id)?.state } : null,
-        opens: !!(x.followup && !x.handled && !existing && el.ok) }
-    })
-    const preview = { channel: ref.channel, root: rootTs, request: r.id, known: !!r.id, eligible: el, messages: view.length,
-      deliveries: c.deliveries.map(d => ({ site: d.site, report: d.report_ts, completed: d.ts, files: d.files.length, followup: d.followup, acked: d.acked })), replies }
+    const preview = this.previewOf(ref.channel, rootTs, msgs)
+    const r = { id: preview.request }
     if (!apply) return { preview: true, ...preview }
+    await this.refreshGuestChannels().catch(e => this.log(`guest channels: ${e.message}`)) // current membership, before applying
+    if (!this.listens(ref.channel)) throw fail(403, `this site's bot is no longer in ${ref.channel}`)
     this.ledger.queueThread(ref.channel, rootTs, 'recover')
     if (r.id) this.ledger.log(r.id, `${by ?? 'the owner'} asked to recover this thread: read again from Slack`)
     await this.fetchThread(ref.channel, rootTs)
@@ -737,6 +779,32 @@ export class Engine {
     const after = this.ledger.requestByRoot(ref.channel, rootTs)
     return { applied: true, ...preview, request: after?.id ?? null, fetch: this.ledger.thread_(ref.channel, rootTs),
       followups: after ? this.ledger.followups(after.id).map(f => ({ id: f.id, reply: f.reply_ts, state: this.ledger.self(f.id)?.state, page: this.pageUrl(f.id) })) : [] }
+  }
+
+  // What the classifier finds in a thread as read now (msgs: Slack messages, root included), writing nothing. Shared by
+  // recovery by link and the audit's preview. Throws (409) for a root this site may not hold.
+  previewOf(channel, rootTs, msgs) {
+    const rootMsg = msgs.find(x => x.ts === rootTs)
+    if (!rootMsg) throw fail(404, 'the root of that thread is not readable')
+    let r = this.ledger.requestByRoot(channel, rootTs)
+    const g = this.isGuestChannel(channel)
+    if (!r) {
+      if ((rootMsg.user ?? rootMsg.bot_id) === this.me.user) throw fail(409, "this site's own post: its replies are answered on its own request page")
+      const parsed = rootOf(rootMsg.text ?? '', { myBotUser: g ? null : this.me.user, mySite: this.site })
+      if (g && parsed.to && parsed.to !== this.site) throw fail(409, `that request is addressed to ${parsed.to}`)
+      r = { id: null, direction: 'in', author: rootMsg.user ?? rootMsg.bot_id, mode: g ? 'guest' : parsed.mode, guest: g ? 'guest' : null, to_site: parsed.to, channel, root_ts: rootTs }
+    }
+    const view = msgs.filter(x => x.ts !== rootTs).map(viewOf).sort((a, b) => tsNum(a.ts) - tsNum(b.ts))
+    const c = classify(r, view)
+    const el = r.id ? this.eligibleFor(r) : { ok: true }
+    const replies = c.replies.filter(x => x.followup || !['not the requester'].includes(x.why)).map(x => {
+      const existing = this.ledger.followupByReply(channel, x.ts)
+      return { reply: x.ts, followup: x.followup, why: x.why ?? null, text: short(view.find(v => v.ts === x.ts)?.text, 200), prior: x.prior ? { site: x.prior.site, completed: x.prior.ts, report: x.prior.report_ts, files: x.prior.files.map(f => f.name) } : null,
+        handled: x.handled, existing: existing ? { id: existing.id, state: this.ledger.self(existing.id)?.state } : null,
+        opens: !!(x.followup && !x.handled && !existing && el.ok) }
+    })
+    return { channel, root: rootTs, request: r.id, known: !!r.id, eligible: el, messages: view.length,
+      deliveries: c.deliveries.map(d => ({ site: d.site, report: d.report_ts, completed: d.ts, files: d.files.length, followup: d.followup, acked: d.acked })), replies }
   }
 
   // The rollout preview: which locally kept replies may be follow-ups, from this ledger alone (no Slack call), once,

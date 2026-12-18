@@ -107,6 +107,38 @@ CREATE TABLE IF NOT EXISTS gaps (
   id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, started TEXT NOT NULL, ended TEXT, detail TEXT);
 `
 
+// Schema 5 (guild-reopen p2): recovery records per gap and channel (connection facts stay in `gaps`), recovery items
+// (one per thing to verify: an observation from a feed, an audit finding, an owner's link) tied to the thread read that
+// verifies them, persisted Slack call counters, the producer's journal of observed thread changes, consumer
+// checkpoints per source and channel, and owner-initiated audits (their bookkeeping apart from the request ledger).
+const SCHEMA5 = `
+CREATE INDEX IF NOT EXISTS gaps_started ON gaps(started);
+CREATE TABLE IF NOT EXISTS recovery (
+  gap_id INTEGER NOT NULL, channel TEXT NOT NULL, state TEXT NOT NULL, source TEXT, checkpoint TEXT, pending INTEGER NOT NULL DEFAULT 0,
+  checked TEXT, error TEXT, membership TEXT, created TEXT NOT NULL, updated TEXT NOT NULL,
+  PRIMARY KEY (gap_id, channel));
+CREATE TABLE IF NOT EXISTS recovery_items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ref TEXT UNIQUE NOT NULL, team TEXT, channel TEXT NOT NULL, root_ts TEXT, ts TEXT,
+  kind TEXT NOT NULL, version TEXT, source TEXT NOT NULL, sources INTEGER NOT NULL DEFAULT 1, observed TEXT, state TEXT NOT NULL,
+  gen INTEGER, detail TEXT, created TEXT NOT NULL, updated TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS recovery_items_thread ON recovery_items(channel, root_ts, state);
+CREATE INDEX IF NOT EXISTS recovery_items_state ON recovery_items(state);
+CREATE TABLE IF NOT EXISTS calls (
+  purpose TEXT NOT NULL, method TEXT NOT NULL, variant TEXT NOT NULL, n INTEGER NOT NULL, first TEXT NOT NULL, last TEXT NOT NULL,
+  PRIMARY KEY (purpose, method, variant));
+CREATE TABLE IF NOT EXISTS journal (
+  channel TEXT NOT NULL, seq INTEGER NOT NULL, gen TEXT NOT NULL, team TEXT, root_ts TEXT, ts TEXT NOT NULL, kind TEXT NOT NULL,
+  version TEXT, at TEXT NOT NULL, PRIMARY KEY (channel, seq));
+CREATE INDEX IF NOT EXISTS journal_at ON journal(at);
+CREATE TABLE IF NOT EXISTS feed_checkpoints (
+  source TEXT NOT NULL, channel TEXT NOT NULL, team TEXT, gen TEXT, checkpoint INTEGER NOT NULL, enrolled_at TEXT NOT NULL,
+  covered_until TEXT, published TEXT, first INTEGER, last INTEGER, seen TEXT, read_at TEXT, issues TEXT, error TEXT, updated TEXT NOT NULL,
+  PRIMARY KEY (source, channel));
+CREATE TABLE IF NOT EXISTS audits (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, scope TEXT NOT NULL, state TEXT NOT NULL, budget INTEGER NOT NULL,
+  used INTEGER NOT NULL DEFAULT 0, progress TEXT, findings TEXT, apply TEXT, by TEXT, error TEXT, created TEXT NOT NULL, updated TEXT NOT NULL);
+`
+
 export const now = () => new Date().toISOString()
 export const SELF = 'self'
 
@@ -119,6 +151,7 @@ export class Ledger {
     this.db.exec(SCHEMA2)
     this.db.exec(SCHEMA3)
     this.db.exec(SCHEMA4)
+    this.db.exec(SCHEMA5)
     this.upgrade()
   }
   q(sql) { return this.db.prepare(sql) }
@@ -142,7 +175,11 @@ export class Ledger {
     // a message carried (NULL: not known, e.g. stored before), an event's retries; indexed lookups by thread and reply.
     for (const [table, c, t] of [['requests', 'parent', 'TEXT'], ['requests', 'reply_ts', 'TEXT'], ['requests', 'prior', 'TEXT'], ['requests', 'changed', 'TEXT'],
       ['messages', 'files', 'TEXT'], ['messages', 'meta', 'TEXT'], ['reports', 'followup', 'TEXT'],
-      ['events', 'attempts', 'INTEGER NOT NULL DEFAULT 0'], ['events', 'retry_at', 'TEXT']])
+      ['events', 'attempts', 'INTEGER NOT NULL DEFAULT 0'], ['events', 'retry_at', 'TEXT'],
+      // guild-reopen p2: a thread read's generation (gen: wanted; read_gen: the read under way or last completed;
+      // verified_gen: classified), its per-read progress ({gen, seen}) and a hold (an audit's apply budget).
+      ['thread_fetch', 'gen', 'INTEGER NOT NULL DEFAULT 1'], ['thread_fetch', 'read_gen', 'INTEGER'], ['thread_fetch', 'verified_gen', 'INTEGER'],
+      ['thread_fetch', 'progress', 'TEXT'], ['thread_fetch', 'hold', 'TEXT']])
       if (!this.cols(table).has(c)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${c} ${t}`)
     this.db.exec(`CREATE INDEX IF NOT EXISTS requests_root ON requests(channel, root_ts);
       CREATE INDEX IF NOT EXISTS requests_parent ON requests(parent);
@@ -288,28 +325,93 @@ export class Ledger {
   undelivered() { return this.q("SELECT * FROM posts WHERE state IN ('pending','uncertain','files') ORDER BY created").all() }
   postsOf(id) { return this.q('SELECT * FROM posts WHERE request_id=? ORDER BY created').all(id) }
 
-  // ---- thread fetches (guild-reopen p1): one row per thread, coalesced; page progress and retries persisted ----
-  queueThread(channel, rootTs, reason) {
+  // ---- thread fetches (guild-reopen p1, p2): one row per thread, coalesced; page progress and retries persisted ----
+  // A request while a read is under way raises the wanted generation: the read in progress finishes, and the thread is
+  // read once more afresh (an edit or deletion may have landed after its page was read). Returns the row.
+  queueThread(channel, rootTs, reason, { hold = null } = {}) {
     const t = this.thread_(channel, rootTs)
-    if (t && ['queued', 'fetching'].includes(t.state)) return t
-    this.q(`INSERT INTO thread_fetch(channel, root_ts, reason, state, cursor, pages, attempts, next_at, requested, updated) VALUES(?,?,?,'queued',NULL,0,0,?,?,?)
-      ON CONFLICT(channel, root_ts) DO UPDATE SET reason=excluded.reason, state='queued', cursor=NULL, pages=0, attempts=0, next_at=excluded.next_at, error=NULL, requested=excluded.requested, updated=excluded.updated`)
-      .run(channel, rootTs, reason, now(), now(), now())
+    if (t && t.state === 'queued') { if (hold !== t.hold) this.updateThread(channel, rootTs, { hold }); return this.thread_(channel, rootTs) }
+    if (t && ['fetching', 'read'].includes(t.state)) {
+      if (t.gen <= (t.read_gen ?? 0)) this.updateThread(channel, rootTs, { gen: (t.read_gen ?? 0) + 1 })
+      return this.thread_(channel, rootTs)
+    }
+    this.q(`INSERT INTO thread_fetch(channel, root_ts, reason, state, cursor, pages, attempts, next_at, requested, updated, gen, hold) VALUES(?,?,?,'queued',NULL,0,0,?,?,?,1,?)
+      ON CONFLICT(channel, root_ts) DO UPDATE SET reason=excluded.reason, state='queued', cursor=NULL, pages=0, attempts=0, next_at=excluded.next_at, error=NULL, result=NULL, progress=NULL,
+        requested=excluded.requested, updated=excluded.updated, gen=coalesce(thread_fetch.read_gen, 0) + 1, hold=excluded.hold`)
+      .run(channel, rootTs, reason, now(), now(), now(), hold)
     return this.thread_(channel, rootTs)
   }
+  // A live edit or deletion in a thread whose read is under way: verify again after that read completes.
+  bumpThread(channel, rootTs) {
+    const t = this.thread_(channel, rootTs)
+    if (t && ['fetching', 'read'].includes(t.state) && t.gen <= (t.read_gen ?? 0)) this.updateThread(channel, rootTs, { gen: (t.read_gen ?? 0) + 1 })
+  }
   thread_(channel, rootTs) { return this.q('SELECT * FROM thread_fetch WHERE channel=? AND root_ts=?').get(channel, rootTs) }
-  dueThreads() { return this.q("SELECT * FROM thread_fetch WHERE state IN ('queued','fetching') AND next_at<=? ORDER BY next_at LIMIT 20").all(now()) }
-  threadFetches() { return this.q("SELECT * FROM thread_fetch WHERE state<>'done' OR updated>? ORDER BY updated DESC LIMIT 50").all(new Date(Date.now() - 86400_000).toISOString()) }
+  dueThreads(limit = 20) { return this.q("SELECT * FROM thread_fetch WHERE state IN ('queued','fetching') AND hold IS NULL AND next_at<=? ORDER BY next_at LIMIT ?").all(now(), limit) }
+  threadFetches() { return this.q("SELECT * FROM thread_fetch WHERE state NOT IN ('done') OR updated>? ORDER BY updated DESC LIMIT 50").all(new Date(Date.now() - 86400_000).toISOString()) }
   updateThread(channel, rootTs, fields) {
     const keys = Object.keys(fields)
     this.q(`UPDATE thread_fetch SET ${keys.map(k => `${k}=?`).join(', ')}, updated=? WHERE channel=? AND root_ts=?`).run(...keys.map(k => fields[k] ?? null), now(), channel, rootTs)
   }
 
-  // ---- coverage gaps (guild-reopen p1, for p2): intervals in which a socket event may have been missed ----
+  // ---- recovery items (guild-reopen p2): what must be verified, and the read that verifies it ----
+  // ref identifies the change itself (team, channel, message, kind, version), so the same change reported by several
+  // observers, a socket event and an audit is one item. Returns {item, fresh}.
+  addItem({ team, channel, root_ts, ts, kind, version, source, observed, state = 'pending', detail = null }) {
+    const ref = `${team ?? ''}:${channel}:${ts ?? root_ts}:${kind}:${version ?? ''}`
+    const r = this.q(`INSERT OR IGNORE INTO recovery_items(ref, team, channel, root_ts, ts, kind, version, source, observed, state, detail, created, updated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      .run(ref, team ?? null, channel, root_ts ?? null, ts ?? null, kind, version ?? null, source, observed ?? null, state, detail, now(), now())
+    if (!r.changes) this.q('UPDATE recovery_items SET sources=sources+1, updated=? WHERE ref=? AND source<>?').run(now(), ref, source)
+    return { item: this.q('SELECT * FROM recovery_items WHERE ref=?').get(ref), fresh: r.changes > 0 }
+  }
+  updateItem(id, fields) {
+    const keys = Object.keys(fields)
+    this.q(`UPDATE recovery_items SET ${keys.map(k => `${k}=?`).join(', ')}, updated=? WHERE id=?`).run(...keys.map(k => fields[k] ?? null), now(), id)
+  }
+  items(where = "state NOT IN ('verified','accounted')", ...args) { return this.q(`SELECT * FROM recovery_items WHERE ${where} ORDER BY id LIMIT 200`).all(...args) }
+  itemCounts() { return Object.fromEntries(this.q('SELECT state, count(*) n FROM recovery_items GROUP BY state').all().map(x => [x.state, x.n])) }
+  // A complete, classified read of generation gen verifies every item of that thread queued at or before it.
+  verifyItems(channel, rootTs, gen) {
+    return this.q("UPDATE recovery_items SET state='verified', updated=? WHERE channel=? AND root_ts=? AND state='queued' AND coalesce(gen, 0)<=?").run(now(), channel, rootTs, gen).changes
+  }
+  // A read that could not complete leaves its items visibly incomplete (never verified, never a withdrawal).
+  failItems(channel, rootTs, why) { this.q("UPDATE recovery_items SET state='incomplete', detail=?, updated=? WHERE channel=? AND root_ts=? AND state='queued'").run(why, now(), channel, rootTs) }
+
+  // ---- Slack call counters (guild-reopen p2): persisted, by purpose, method and variant (first try, page, retry) ----
+  countCall(purpose, method, variant) {
+    this.q(`INSERT INTO calls(purpose, method, variant, n, first, last) VALUES(?,?,?,1,?,?) ON CONFLICT(purpose, method, variant) DO UPDATE SET n=n+1, last=excluded.last`).run(purpose, method, variant, now(), now())
+  }
+  callCounts() { return this.q('SELECT * FROM calls ORDER BY purpose, method, variant').all() }
+
+  // ---- coverage gaps (guild-reopen p1, p2): intervals in which a socket event may have been missed ----
+  // A gap is a connection fact (started, ended). What was recovered for it is kept per channel in `recovery`.
   openGap(kind, started, detail) {
     if (this.q('SELECT 1 FROM gaps WHERE ended IS NULL').get()) return
     this.q('INSERT INTO gaps(kind, started, detail) VALUES(?,?,?)').run(kind, started ?? now(), detail ?? null)
   }
-  closeGap(at) { this.q('UPDATE gaps SET ended=? WHERE ended IS NULL').run(at ?? now()) }
+  // Ends the open gap (a reconnect ends only the connection gap) and returns the ids ended.
+  closeGap(at) {
+    const ids = this.q('SELECT id FROM gaps WHERE ended IS NULL').all().map(g => g.id)
+    this.q('UPDATE gaps SET ended=? WHERE ended IS NULL').run(at ?? now())
+    return ids
+  }
   gaps(days = 14) { return this.q('SELECT * FROM gaps WHERE ended IS NULL OR ended>? ORDER BY id DESC LIMIT 100').all(new Date(Date.now() - days * 86400_000).toISOString()) }
+  // Every interval, newest first, by indexed id pages (older than the display window included).
+  gapPage({ before = null, limit = 50 } = {}) {
+    const rows = this.q('SELECT * FROM gaps WHERE id < ? ORDER BY id DESC LIMIT ?').all(before ?? Number.MAX_SAFE_INTEGER, limit + 1)
+    return { gaps: rows.slice(0, limit), next: rows.length > limit ? rows[limit - 1].id : null }
+  }
+  gap(id) { return this.q('SELECT * FROM gaps WHERE id=?').get(id) }
+  // Recovery records: one per gap and channel this site listened to when the gap ended (earlier membership: unknown).
+  ensureRecovery(gapId, channels, membership = 'at the end of the gap') {
+    for (const c of channels) this.q("INSERT OR IGNORE INTO recovery(gap_id, channel, state, membership, created, updated) VALUES(?,?,'unknown',?,?,?)").run(gapId, c, membership, now(), now())
+  }
+  recovery(gapId) { return this.q('SELECT * FROM recovery WHERE gap_id=? ORDER BY channel').all(gapId) }
+  recoveryOf(channel, states = null) { return this.q(`SELECT r.*, g.started, g.ended, g.kind FROM recovery r JOIN gaps g ON g.id=r.gap_id WHERE r.channel=?${states ? ` AND r.state IN (${states.map(() => '?').join(',')})` : ''} ORDER BY g.id`).all(channel, ...(states ?? [])) }
+  updateRecovery(gapId, channel, fields) {
+    const keys = Object.keys(fields)
+    this.q(`UPDATE recovery SET ${keys.map(k => `${k}=?`).join(', ')}, updated=? WHERE gap_id=? AND channel=?`).run(...keys.map(k => fields[k] ?? null), now(), gapId, channel)
+  }
+  recoveryCounts() { return Object.fromEntries(this.q('SELECT state, count(*) n FROM recovery GROUP BY state').all().map(x => [x.state, x.n])) }
+  pendingEventCount() { return this.q('SELECT count(*) n FROM events WHERE processed=0').get().n }
 }

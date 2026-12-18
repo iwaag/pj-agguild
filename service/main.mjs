@@ -8,6 +8,9 @@ import { Slack } from './slack.mjs'
 import { Core } from './core.mjs'
 import { Engine } from './engine.mjs'
 import { serve } from './web.mjs'
+import { Coverage } from './coverage.mjs'
+import { statSync } from 'node:fs'
+import { join } from 'node:path'
 
 const log = (...a) => console.log(new Date().toISOString(), ...a)
 const env = k => { const v = process.env[k]; if (!v) { log(`${k} is not set`); process.exit(2) } return v }
@@ -20,9 +23,11 @@ const config = new Config(data)
 const slack = new Slack({ botToken: env('SLACK_BOT_TOKEN'), appToken: env('SLACK_APP_TOKEN'), log })
 const core = new Core({ coreUrl, log })
 const engine = new Engine({ ledger, slack, core, config, log, dataDir: data })
+const coverage = new Coverage({ ledger, engine, config, log })
+slack.onCount = (purpose, method, variant) => ledger.countCall(purpose, method, variant) // guild-reopen p2: kept across restarts
 
 const status = () => ({ socket: engine.state.socket, detail: engine.state.detail, site: config.get().site, channel: config.get().channel, team: engine.me.team, bot: engine.me.user, botName: engine.me.name, intake: config.get().intake, guestChannels: [...engine.guestChannels].map(([id, name]) => ({ id, name })), owner: engine.owner() ? { user: engine.owner().user, since: engine.owner().since } : null, undelivered: ledger.undelivered().length })
-serve({ port, engine, ledger, config, core, log, status, dataDir: data })
+serve({ port, engine, ledger, config, core, log, status, dataDir: data, coverage })
 
 // The page's own address, as people open it (the service directory knows the node's name).
 const findUrl = async () => {
@@ -39,9 +44,10 @@ const every = (ms, what, fn) => { const tick = async () => { try { await slack.a
 
 // Coverage (guild-reopen p1, for p2): every interval in which a socket event may have been missed is kept — a stop
 // (clean or not, from the last heartbeat) and every disconnection. The page shows them with the targeted recovery.
+let startGaps = []
 {
   const alive = ledger.get('alive'), clean = ledger.get('clean_stop')
-  ledger.closeGap(alive ?? undefined)
+  startGaps = ledger.closeGap(alive ?? undefined)
   if (alive) { ledger.openGap(clean && clean >= alive ? 'stopped' : 'unclean stop', clean && clean >= alive ? clean : alive, clean && clean >= alive ? 'the service was stopped' : 'the service ended without a clean stop (from its last heartbeat)'); ledger.set('clean_stop', '') }
   else ledger.openGap('tracking started', new Date().toISOString(), 'coverage is recorded from this start on; earlier intervals are not known')
   ledger.set('alive', new Date().toISOString())
@@ -56,8 +62,13 @@ for (;;) {
 await engine.refreshGuestChannels().catch(e => log(`guest channels: ${e.message}`))
 log(`Slack: ${engine.me.teamName} as <@${engine.me.user}>; site ${config.get().site ?? '(not set)'}; channel ${config.get().channel ?? '(not set)'}`)
 await findUrl()
+// guild-reopen p2: recovery records for the gaps (connection facts) and evidence-driven work only: local events first,
+// then threads already queued, then a trusted source's new observations. No completed thread is read because of a start.
+coverage.start()
+coverage.gapEnded(startGaps)
 await slack.as('startup', () => engine.drain()) // deliveries stored before a restart
 await slack.as('startup', () => engine.fetchThreads()) // follow-up recovery already queued (never all terminal threads)
+try { coverage.consume() } catch (e) { log(`feed: ${e.message}`) }
 try { const m = engine.migrationPreview(); if (m.candidates?.length) log(`follow-up rollout preview: ${m.candidates.length} locally kept repl(ies) to check (page: Coverage)`) } catch (e) { log(`follow-up preview: ${e.message}`) }
 
 slack.connect({
@@ -65,7 +76,11 @@ slack.connect({
   onState: (s, detail) => {
     engine.state.socket = s; engine.state.detail = detail
     log(`socket: ${s} ${detail}`)
-    if (s === 'connected') { ledger.closeGap(); slack.as('reconnect', () => engine.reconcile()).catch(e => log(`reconcile: ${e.message}`)) }
+    if (s === 'connected') {
+      // a reconnect ends only the connection gap; its recovery record stays until evidence covers it
+      try { coverage.gapEnded(ledger.closeGap()); coverage.consume() } catch (e) { log(`coverage: ${e.message}`) }
+      slack.as('reconnect', () => engine.reconcile()).catch(e => log(`reconcile: ${e.message}`))
+    }
     else ledger.openGap('disconnected', new Date().toISOString(), `${s}${detail ? `: ${detail}` : ''}`)
   },
 })
@@ -78,6 +93,25 @@ every(90_000, 'files', () => engine.fetchFiles())
 every(10 * 60_000, 'reconcile', () => engine.reconcile())
 every(60_000, 'retries', async () => { await engine.drain(); await engine.fetchThreads() }) // local unless a thread is queued
 every(15 * 60_000, 'address', findUrl)
+// guild-reopen p2 feed (opt-in): republish this site's feed each minute (its `published` time is what a consumer's
+// coverage reaches), and read a trusted source's files when they change (local files; no Slack call unless an
+// observation names a thread this site's own evidence lacks).
+const feedMtimes = new Map()
+setInterval(() => {
+  try {
+    const f = config.get().feed
+    if (!f || f.enabled === false) return
+    if (f.export && engine.state.socket === 'connected') coverage.exportFeed()
+    let changed = false
+    for (const src of f.sources ?? []) for (const ch of src.channels ?? []) {
+      const file = join(src.dir, `${src.team}-${ch}.json`)
+      let m = null
+      try { m = statSync(file).mtimeMs } catch { m = -1 }
+      if (feedMtimes.get(file) !== m) { feedMtimes.set(file, m); changed = true }
+    }
+    if (changed) slack.as('thread:source', () => coverage.consume())
+  } catch (e) { log(`feed: ${e.message}`) }
+}, 60_000).unref()
 // ensure_notification p3: notices follow the ledger's facts, also after a restart (withdrawals only; see reconcileNotices)
 const repairNotices = async () => { const r = await engine.reconcileNotices({ apply: true }); for (const d of r.applied) if (d.result && d.result !== 'recorded') log(`notice ${d.notice}: ${d.change} → ${d.result}`) }
 setTimeout(() => repairNotices().catch(e => log(`notice repair: ${e.message}`)), 20_000)

@@ -18,22 +18,32 @@ export class Slack {
   ctx = new AsyncLocalStorage()
   counts = new Map()
   since = new Date().toISOString()
+  // guild-reopen p2: onCount(purpose, method, variant) persists them (main.mjs: the ledger's `calls`); a gate(purpose,
+  // method) set by the caller may refuse an attempt before it is sent (an audit's hard budget counts every attempt).
+  onCount = null
   as(purpose, fn) { return this.ctx.run(purpose, fn) }
-  count(what) { this.counts.set(what, (this.counts.get(what) ?? 0) + 1) }
+  count(what, purpose, method, variant) {
+    this.counts.set(what, (this.counts.get(what) ?? 0) + 1)
+    try { this.onCount?.(purpose, method, variant) } catch { /* counting never fails a call */ }
+  }
   calls() { return { since: this.since, counts: Object.fromEntries([...this.counts].sort()) } }
 
-  async call(method, args = {}, { token = this.botToken, timeoutMs = 20_000, purpose } = {}) {
+  // retry: false hands a 429 back at once (SlackError with retryAfter), so a queued read keeps its place and waits.
+  // gate: called before every attempt (first, page or retry); it throws to stop the call before it is sent.
+  async call(method, args = {}, { token = this.botToken, timeoutMs = 20_000, purpose, retry = true, gate = null } = {}) {
     const why = purpose ?? this.ctx.getStore() ?? 'other'
     const body = new URLSearchParams()
     for (const [k, v] of Object.entries(args)) if (v !== undefined && v !== null) body.set(k, typeof v === 'object' ? JSON.stringify(v) : String(v))
     for (let attempt = 0; ; attempt++) {
-      this.count(`${why} ${method}${attempt ? ' (retry)' : args.cursor ? ' (page)' : ''}`)
+      const variant = attempt ? 'retry' : args.cursor ? 'page' : 'first'
+      gate?.(why, method, variant)
+      this.count(`${why} ${method}${attempt ? ' (retry)' : args.cursor ? ' (page)' : ''}`, why, method, variant)
       const r = await fetch(API + method, {
         method: 'POST', body, signal: AbortSignal.timeout(timeoutMs),
         headers: { authorization: `Bearer ${token}`, 'content-type': 'application/x-www-form-urlencoded' },
       })
       const after = Number(r.headers.get('retry-after')) || 5
-      if (r.status === 429 && attempt < 5) { await sleep(after * 1000); continue }
+      if (r.status === 429 && retry && attempt < 5) { await sleep(after * 1000); continue }
       const j = await r.json().catch(() => ({ ok: false, error: r.status === 429 ? 'ratelimited' : `http ${r.status}` }))
       if (!j.ok) throw new SlackError(method, j.error ?? `http ${r.status}`, j.needed ? `needs ${j.needed}` : '', r.status === 429 ? after : null)
       return j
