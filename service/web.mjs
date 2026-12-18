@@ -2,7 +2,7 @@
 import { createServer } from 'node:http'
 import { createReadStream, statSync } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
-import { submissionText, MODES } from './guild.mjs'
+import { submissionText, followupSubmissionText, MODES } from './guild.mjs'
 import { SELF } from './ledger.mjs'
 
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
@@ -32,7 +32,7 @@ textarea,input,select{font:inherit;width:100%;padding:.4rem;border:1px solid var
 form.inline{display:inline}.row{display:flex;gap:.5rem;flex-wrap:wrap;align-items:center}.err{color:var(--bad)}.ok{color:var(--ok)}
 table{border-collapse:collapse;width:100%}td,th{text-align:left;padding:.3rem .4rem;border-bottom:1px solid var(--line);vertical-align:top}
 nav{display:flex;gap:1rem;margin-bottom:.6rem}.tag{display:inline-block;border:1px solid var(--line);border-radius:4px;padding:0 .35rem;font-size:.82em;color:var(--mut)}
-label.radio{display:block;margin:.15rem 0}label.radio input{width:auto}.tag.guest{border-color:var(--warn);color:var(--warn)}`
+label.radio{display:block;margin:.15rem 0}label.radio input{width:auto}.tag.guest{border-color:var(--warn);color:var(--warn)}.tag.fu{border-color:var(--acc);color:var(--acc)}`
 
 const page = (title, body) => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title><style>${CSS}</style></head><body><main><nav><a href="/">Guild requests</a><a href="/settings">Settings</a></nav>${body}</main></body></html>`
 
@@ -54,7 +54,7 @@ export function serve({ port, engine, ledger, config, core, log, status, dataDir
 
   const list = () => {
     const rs = ledger.requests()
-    const row = r => `<div class="card"><div class="row"><a href="/request/${enc(r.id)}"><b>${esc(short(r.body, 90))}</b></a> ${r.guest ? `<span class="tag guest">guest ${esc(r.guest)}</span>` : ''}<span class="tag">${esc(r.mode ?? '')}</span>${r.recruit === 'closed' && r.mode !== 'addressed' ? ' <span class="tag">closed</span>' : ''}</div>
+    const row = r => `<div class="card"><div class="row">${r.parent ? '<span class="tag fu">follow-up</span> ' : ''}<a href="/request/${enc(r.id)}"><b>${esc(short(r.body, 90))}</b></a> ${r.guest ? `<span class="tag guest">guest ${esc(r.guest)}</span>` : ''}<span class="tag">${esc(r.mode ?? '')}</span>${r.recruit === 'closed' && r.mode !== 'addressed' ? ' <span class="tag">closed</span>' : ''}</div>
       <div class="mut">${r.direction === 'in' ? `from ${esc(r.author_name ?? r.author)}${r.author_site ? ` (${esc(r.author_site)})` : ''}` : `this site's request${r.to_site ? ` to ${esc(r.to_site)}` : ''}`} · ${esc(sourceOf(r))} · ${slackTime(r.root_ts)} · <span class="state st-${r.state}">${esc(STATE_TEXT[r.state] ?? r.state)}</span></div></div>`
     const incoming = rs.filter(r => r.direction === 'in'), outgoing = rs.filter(r => r.direction === 'out')
     const undelivered = ledger.undelivered()
@@ -71,7 +71,39 @@ export function serve({ port, engine, ledger, config, core, log, status, dataDir
         </div>
         <div class="row" style="margin-top:.4rem"><button class="primary">Post to the guild channel</button></div></form>
       <h2>Incoming</h2>${incoming.map(row).join('') || '<div class="mut">None yet.</div>'}
-      <h2>This site's requests</h2>${outgoing.map(row).join('') || '<div class="mut">None yet.</div>'}`)
+      <h2>This site's requests</h2>${outgoing.map(row).join('') || '<div class="mut">None yet.</div>'}
+      ${coverageHtml()}`)
+  }
+
+  // guild-reopen p1: where this site may have missed a reply, and the targeted recovery of one named thread.
+  const coverageHtml = () => {
+    const gaps = ledger.gaps(14), fetches = ledger.threadFetches(), failed = ledger.failedEvents()
+    let mig = null
+    try { mig = JSON.parse(ledger.get('fu_migration') ?? 'null') } catch { /* none */ }
+    const open = (mig?.candidates ?? []).filter(x => !ledger.followupByReply(x.channel, x.reply))
+    const dur = g => { const ms = Date.parse(g.ended ?? new Date().toISOString()) - Date.parse(g.started); return ms < 120_000 ? `${Math.round(ms / 1000)} s` : ms < 7200_000 ? `${Math.round(ms / 60_000)} min` : `${(ms / 3600_000).toFixed(1)} h` }
+    return `<h2 id="coverage">Coverage and recovery</h2><div class="card">
+      <div class="mut">Replies reach this site through Slack's events. Slack delivers them on a best-effort basis, and nothing here reads completed threads on a schedule, so a reply posted to a completed request while this site was not listening is found only when you name its thread below. Recovery is not guaranteed for a thread nobody names.</div>
+      <form method="get" action="/recover" class="row" style="margin-top:.5rem"><input name="link" placeholder="Slack link of the reply or the request (Copy link)" style="max-width:36rem"><button>Preview recovery</button></form>
+      ${open.length ? `<div style="margin-top:.6rem"><b>Kept here before follow-ups existed</b> <span class="mut">(rollout preview ${when(mig.at)}; read from this ledger only)</span><ul>${open.map(x => `<li>${esc(x.text)} <span class="mut">· ${esc(x.verdict)} · reply ${esc(x.reply)}</span> <a href="/recover?channel=${enc(x.channel)}&ts=${enc(x.root)}">preview recovery</a></li>`).join('')}</ul></div>` : ''}
+      ${fetches.length ? `<div style="margin-top:.6rem"><b>Threads read again</b><table>${fetches.map(t => `<tr><td class="mut">${when(t.updated)}</td><td>${esc(t.channel)} ${esc(t.root_ts)} · ${esc(t.reason)} · <b>${esc(t.state)}</b>${t.pages ? ` · ${t.pages} page(s)` : ''}${t.attempts ? ` · ${t.attempts} tr${t.attempts > 1 ? 'ies' : 'y'}` : ''}${t.error ? ` <span class="err">${esc(t.error)}</span>` : ''}</td></tr>`).join('')}</table></div>` : ''}
+      ${failed.length ? `<div style="margin-top:.6rem" class="err"><b>Deliveries not applied</b><table>${failed.map(e => `<tr><td class="mut">${when(e.received)}</td><td>${esc(e.event_key)} · ${e.attempts} tr${e.attempts === 1 ? 'y' : 'ies'}: ${esc(e.error)}</td></tr>`).join('')}</table></div>` : ''}
+      <div style="margin-top:.6rem"><b>Intervals with uncertain coverage</b> <span class="mut">(last 14 days)</span>${gaps.length ? `<table>${gaps.slice(0, 30).map(g => `<tr><td class="mut" style="white-space:nowrap">${when(g.started)} – ${g.ended ? when(g.ended) : 'now'}</td><td>${esc(g.kind)} · ${dur(g)}${g.detail ? ` <span class="mut">${esc(g.detail)}</span>` : ''}</td></tr>`).join('')}</table>${gaps.length > 30 ? `<div class="mut">… ${gaps.length - 30} more (GET /api/coverage)</div>` : ''}` : '<div class="mut">None recorded.</div>'}</div></div>`
+  }
+
+  // The recovery preview of one thread: what the same classifier finds, before anything is written.
+  const recoverPage = async q => {
+    let v, err = null
+    try { v = await engine.recover({ link: q.get('link'), channel: q.get('channel'), ts: q.get('ts'), apply: false }) } catch (e) { err = e.message }
+    if (err) return page('Recover a thread', `<h1>Recover a thread</h1><p class="err">${esc(err)}</p><p><a href="/#coverage">Back</a></p>`)
+    const rows = v.replies.map(x => `<tr><td class="mut">${slackTime(x.reply)}</td><td>${esc(x.text)}<div class="mut">${x.followup ? `follow-up after ${esc(x.prior?.site ?? '?')}'s delivery (${slackTime(x.prior?.completed)}${x.prior?.files?.length ? `, ${x.prior.files.length} file(s)` : ''})` : esc(x.why)}${x.handled ? ` · taken up by ${esc(x.handled.site)}` : ''}${x.existing ? ` · already here: <a href="/request/${enc(x.existing.id)}">${esc(x.existing.state)}</a>` : ''}</div></td><td>${x.opens ? '<b>opens a decision</b>' : ''}</td></tr>`).join('')
+    return page('Recover a thread', `<h1>Recover a thread</h1><div class="card">
+      <div>Channel ${esc(v.channel)} · root ${esc(v.root)} · ${v.known ? `request <a href="/request/${enc(v.request)}">${esc(v.request)}</a>` : 'not known here: applying records it (without a decision when another site already took it)'} · ${v.messages} repl${v.messages === 1 ? 'y' : 'ies'} read now</div>
+      ${v.eligible.ok ? '' : `<div class="err">Not for this site: ${esc(v.eligible.why)}</div>`}
+      <div class="mut">Deliveries: ${v.deliveries.map(d => `${esc(d.site)} ${slackTime(d.completed)}${d.followup ? ` (follow-up ${esc(d.followup)})` : ''}`).join('; ') || 'none complete'}</div>
+      <table>${rows || '<tr><td class="mut">No reply of the requester.</td></tr>'}</table>
+      <p class="mut">This preview changed nothing. Applying reads the thread once more through the same route as a live event and opens only what is still pending; repeating it opens nothing twice.</p>
+      <form method="post" action="/recover"><input type="hidden" name="channel" value="${esc(v.channel)}"><input type="hidden" name="ts" value="${esc(v.root)}"><button class="primary"${v.replies.some(x => x.opens) || !v.known ? '' : ' disabled'}>Apply</button></form></div>`)
   }
 
   const filesOfPost = p => {
@@ -97,7 +129,7 @@ export function serve({ port, engine, ledger, config, core, log, status, dataDir
   const inputsHtml = (r, input, { retry = false } = {}) => {
     if (!input.files.length && !input.decl) return ''
     return `<div style="margin:.5rem 0"><b>Input files of revision r${r.revision}</b>${input.decl ? ` <span class="mut">(the request declares ${esc(input.decl.name)}, ${esc(size(input.decl.size))}, sha256 ${esc(input.decl.sha256.slice(0, 12))}…)</span>` : ''}
-      ${input.files.length ? `<table>${input.files.map(f => `<tr><td>${f.state === 'stored' ? `<a href="/request/${enc(r.id)}/file/${enc(f.file_id)}">${esc(f.name)}</a>` : esc(f.name)}</td><td>${esc(size(f.size))}</td><td>${f.state === 'stored' ? `<span class="ok">kept here</span> <span class="mut">sha256 ${esc((f.sha256 ?? '').slice(0, 12))}…${input.decl ? (f.sha256 === input.decl.sha256 ? ' = declared' : ' ≠ declared') : ''}</span>` : `<span class="err">${esc(f.state === 'pending' ? 'not fetched yet' : f.state)}${f.error ? `: ${esc(f.error)}` : ''}</span>`}</td></tr>`).join('')}</table>` : ''}
+      ${input.files.length ? `<table>${input.files.map(f => `<tr><td>${f.origin ? `<span class="tag">${esc({ new: 'new', original: 'original input', prior: 'earlier result' }[f.origin])}</span> ` : ''}${f.state === 'stored' ? `<a href="/request/${enc(f.request_id ?? r.id)}/file/${enc(f.file_id)}">${esc(f.name)}</a>` : esc(f.name)}</td><td>${esc(size(f.size))}</td><td>${f.state === 'stored' ? `<span class="ok">kept here</span> <span class="mut">sha256 ${esc((f.sha256 ?? '').slice(0, 12))}…${input.decl ? (f.sha256 === input.decl.sha256 ? ' = declared' : ' ≠ declared') : ''}</span>` : `<span class="err">${esc(f.state === 'pending' ? 'not fetched yet' : f.state)}${f.error ? `: ${esc(f.error)}` : ''}</span>`}</td></tr>`).join('')}</table>` : ''}
       ${input.complete ? '' : `<div class="err">Not complete: ${esc(input.problem)}. The request cannot be accepted until it is.</div>${retry ? `<form method="post" action="/request/${enc(r.id)}/inputs/retry" style="margin-top:.3rem"><button>Read the post again and retry the input</button></form>` : ''}`}</div>`
   }
 
@@ -154,13 +186,14 @@ export function serve({ port, engine, ledger, config, core, log, status, dataDir
     const input = r.direction === 'in' ? engine.inputs(r) : null
     const frozen = JSON.parse(s?.approved_inputs ?? '[]')
     if (r.direction === 'in' && ['candidate', 'changes-requested'].includes(s?.state)) {
-      const preview = submissionText(r, { ...s, approved_text: r.body, approved_by: by, approved_revision: r.revision, approved_inputs: JSON.stringify(input.files.map(f => ({ name: f.name, size: f.size, sha256: f.sha256 ?? '(not kept yet)', url: engine.fileUrl(id, f.file_id) }))) }, { mySite: c.site })
+      const draft = { ...s, approved_text: r.body, approved_by: by, approved_revision: r.revision, approved_inputs: JSON.stringify(input.files.map(f => ({ name: f.name, size: f.size, sha256: f.sha256 ?? '(not kept yet)', url: engine.fileUrl(id, f.file_id), origin: f.origin }))) }
+      const preview = r.parent ? followupSubmissionText(r, draft, { mySite: c.site, parent: ledger.request(r.parent), prior: JSON.parse(r.prior ?? '{}') }) : submissionText(r, draft, { mySite: c.site })
       decide = `<h2>Decide</h2><div class="card">
         <p>Request revision <b>r${r.revision}</b> · ${esc(MODES[r.mode] ?? r.mode)}</p>
         <p>Intake agent: <b>${esc(c.intake ?? '(none set: Settings)')}</b><br><span class="mut">It decides after your acceptance whether to answer directly, ask one of this site's workflows or propose a new project (which needs your second approval here).</span><br>
         It may ask any workflow of this site that takes requests, or propose a new project.</p>
         <form method="post" action="/request/${enc(id)}/accept"><input type="hidden" name="revision" value="${r.revision}">
-          <p class="mut">${r.guest ? `A guest request: every site in the guest's channel sees it, and the first acceptance in the thread takes it. Accept posts a short “Accepted by ${esc(c.site)}” in the guest's thread and starts, unless another site accepted first. Your comment, questions and approvals stay on this site; the guest can only ask and read.` : r.mode === 'addressed' ? 'Addressed to this site: Accept says so in the thread and starts.' : r.mode === 'all' ? 'Open to all: Accept says so in the thread and starts at once, unless the requester closed recruitment first.' : 'Open, select one: Accept posts an offer; the run starts only after the requester selects this site.'} Nothing has started yet.</p>
+          <p class="mut">${r.parent ? `A follow-up: ${r.mode === 'all' ? 'every site whose owner accepts it does the work' : 'the first site whose acceptance naming this reply reaches the thread takes it'}. Accept posts “Follow-up accepted by ${esc(c.site)} (reply ${esc(r.reply_ts)})” in the thread and starts; the earlier delivery stays as it is. Pass affects only this follow-up, on this site, and posts nothing.` : r.guest ? `A guest request: every site in the guest's channel sees it, and the first acceptance in the thread takes it. Accept posts a short “Accepted by ${esc(c.site)}” in the guest's thread and starts, unless another site accepted first. Your comment, questions and approvals stay on this site; the guest can only ask and read.` : r.mode === 'addressed' ? 'Addressed to this site: Accept says so in the thread and starts.' : r.mode === 'all' ? 'Open to all: Accept says so in the thread and starts at once, unless the requester closed recruitment first.' : 'Open, select one: Accept posts an offer; the run starts only after the requester selects this site.'} Nothing has started yet.</p>
           ${inputsHtml(r, input)}
           <input name="comment" placeholder="${r.guest ? 'Optional comment for the intake, kept with the approval (not posted to the guest)' : 'Optional comment, posted with the acceptance and kept with the approval'}">
           <div class="mut" style="margin-top:.4rem">Text that would be submitted to the intake (revision r${r.revision}):</div><pre>${esc(preview)}</pre>
@@ -189,21 +222,34 @@ export function serve({ port, engine, ledger, config, core, log, status, dataDir
     const ob = engine.owner()
     const isRequesterMsg = m => r.direction === 'in' ? m.user === r.author : ob && m.user === ob.user
     const openReps = ledger.reports(id).filter(x => !x.ack_ref)
-    const threadHtml = thread.map(m => `<tr><td class="mut">${slackTime(m.ts)}</td><td><b>${esc(m.user === engine.me.user ? `${c.site} (this site)` : m.user === r.author ? 'requester' : m.site ?? m.user)}</b>${m.kind && m.kind !== 'comment' ? ` <span class="mut">· ${esc(m.kind)}${m.site ? ` ${esc(m.site)}` : ''}</span>` : ''}${m.deleted ? ' <span class="mut">(deleted)</span>' : ''}<pre>${esc(m.text)}</pre>
+    const threadHtml = thread.map(m => `<tr${r.reply_ts === m.ts ? ' style="outline:2px solid var(--warn)"' : ''}><td class="mut">${slackTime(m.ts)}</td><td>${(() => { const f = ledger.followupByReply(r.channel, m.ts); return f && f.id !== id ? `<a class="tag fu" href="/request/${enc(f.id)}">follow-up</a> ` : '' })()}<b>${esc(m.user === engine.me.user ? `${c.site} (this site)` : m.user === r.author ? 'requester' : m.site ?? m.user)}</b>${m.kind && m.kind !== 'comment' ? ` <span class="mut">· ${esc(m.kind)}${m.site ? ` ${esc(m.site)}` : ''}</span>` : ''}${m.deleted ? ' <span class="mut">(deleted)</span>' : ''}<pre>${esc(m.text)}</pre>
       ${canConfirm && isRequesterMsg(m) && m.kind !== 'command' ? `<form method="post" action="/request/${enc(id)}/confirm" class="row"><input type="hidden" name="ts" value="${esc(m.ts)}">${r.direction === 'in' && s?.state === 'offered' ? '<button name="as" value="selection">Read as selecting this site</button>' : `${openReps.length > 1 || r.direction === 'out' ? `<select name="report" style="max-width:16rem">${openReps.map(x => `<option value="${esc(x.ts)}">report from ${esc(x.site)} ${slackTime(x.ts)}</option>`).join('')}</select>` : ''}<button name="as" value="acknowledgement">Read as acknowledgement</button><button name="as" value="changes">Read as changes requested</button>`}</form>` : ''}</td></tr>`).join('')
     const cmds = ledger.commands(id)
     const apps = ledger.approvals(id)
     const close = r.direction === 'out' && r.mode !== 'addressed' && r.recruit !== 'closed'
       ? `<form method="post" action="/request/${enc(id)}/close" class="row" style="margin-top:.4rem"><button>Close recruitment</button><span class="mut">Posts “Closed” in the thread: sites that have not accepted stop; accepted work still reports.</span></form>` : ''
-    return page('Guild request', `<h1>${r.direction === 'in' ? 'Guild request' : "This site's request"}</h1>
+    const fu = r.parent ? engine.followupContext(r) : null
+    const kids = !r.parent ? ledger.followups(id) : []
+    const fuHtml = fu ? `<div class="card"><b>The earlier round</b>
+        <div class="mut">Original request ${fu.original ? `<a href="/request/${enc(fu.original.id)}">${esc(fu.original.id)}</a> (r${fu.original.revision}, this site: ${esc(STATE_TEXT[fu.original.state] ?? fu.original.state)})${fu.original.link ? ` · <a href="${esc(fu.original.link)}">open in Slack</a>` : ''}` : esc(fu.parent)}</div>
+        ${fu.original ? `<pre>${esc(fu.original.text)}</pre>${fu.original.inputs.length ? `<div class="mut">Its input: ${fu.original.inputs.map(f => `${esc(f.name)} (${esc(size(f.size))})`).join(', ')}</div>` : ''}` : ''}
+        <div style="margin-top:.4rem">Delivered by <b>${esc(fu.prior.site ?? '?')}</b>${fu.prior.bySelf ? ' (this site)' : ''} · completed ${when(fu.prior.completed)}${fu.prior.followup ? ` · for the follow-up ${esc(fu.prior.followup)}` : ''}${fu.prior.acknowledged ? ' · acknowledged' : ''}${fu.prior.files.length ? ` · files: ${fu.prior.files.map(f => esc(f.name)).join(', ')}` : ''}</div>
+        ${fu.prior.text ? `<details><summary class="mut">The earlier result</summary><pre>${esc(fu.prior.text)}</pre></details>` : ''}
+        ${fu.siblings.length ? `<div class="mut" style="margin-top:.4rem">Other replies of the requester after a delivery: ${fu.siblings.map(x => `<a href="/request/${enc(x.id)}">${esc(slackTime(x.reply))}</a> ${esc(STATE_TEXT[x.state] ?? x.state)} “${esc(x.text)}”`).join(' · ')}</div>` : ''}</div>` : ''
+    const kidsHtml = kids.length ? `<h2>Follow-ups</h2>${kids.map(k => `<div class="card"><a href="/request/${enc(k.id)}"><b>${esc(short(k.body, 100))}</b></a><div class="mut">reply ${slackTime(k.reply_ts)} · <span class="state st-${esc(ledger.self(k.id)?.state ?? k.state)}">${esc(STATE_TEXT[ledger.self(k.id)?.state ?? k.state] ?? k.state)}</span>${k.taken_by ? ` · taken by ${esc(k.taken_by)}` : ''}</div></div>`).join('')}` : ''
+    const changed = r.changed ? JSON.parse(r.changed) : null
+    return page('Guild request', `<h1>${r.parent ? 'Guild follow-up' : r.direction === 'in' ? 'Guild request' : "This site's request"}</h1>
+      ${changed ? `<div class="card err">The requester ${esc(changed.what)} this reply after this site accepted it (${when(changed.at)}${changed.revision ? `, now r${changed.revision}` : ''}). The accepted text and files stay as approved; review what changed.</div>` : ''}
       <div class="card"><div class="state st-${r.state}">${esc(STATE_TEXT[r.state] ?? r.state)}</div>
         <div class="mut">${esc(MODES[r.mode] ?? r.mode ?? '')}${r.mode !== 'addressed' ? ` · recruitment ${esc(r.recruit)}${r.close_ts ? ` ${slackTime(r.close_ts)}` : ''}` : ''}</div>
         <div class="mut">Source: <b>${esc(sourceOf(r))}</b>${r.guest ? ` · bot ${esc(r.author)} · use-only: decided and answered on this page` : ''}</div>
+        ${r.parent ? '<div class="mut">The requester replied after the delivery: their new words first, the earlier round below.</div>' : ''}
         <div class="mut">${r.direction === 'in' ? `Requester: ${esc(r.author_name ?? r.author)}${r.author_site && !r.guest ? ` (site ${esc(r.author_site)})` : ''}${r.to_site ? ` · addressed to ${esc(r.to_site)}` : ''}` : `Posted by ${esc(r.posted_by ?? r.author_name ?? c.site)}${r.to_site ? ` to ${esc(r.to_site)}` : ''}`} · ${slackTime(r.root_ts)}${r.permalink ? ` · <a href="${esc(r.permalink)}">open in Slack</a>` : ''}</div>
         <pre>${esc(r.body)}</pre>${revs.length > 1 ? `<div class="mut">Edited: revision r${r.revision} of ${revs.length}.</div>` : ''}
         ${r.direction === 'in' ? `<div class="row" style="margin-top:.4rem"><a href="${esc(discussUrl(r))}" target="_blank" rel="noopener">Discuss r${r.revision} with Ponderer in a new conversation ↗</a><span class="mut">Prepares a draft citing this revision; nothing is posted, accepted or read by an agent until you send it.</span></div>` : ''}
-        ${r.notice_state && r.notice_state !== 'active' && r.notice_state !== 'withdrawn' ? `<div class="mut">Notice ${esc(r.notice_state)}</div>` : ''}${close}</div>
-      ${decide}${own}${promptsHtml(r)}
+        ${r.notice_state && r.notice_state !== 'active' && r.notice_state !== 'withdrawn' ? `<div class="mut">Notice ${esc(r.notice_state)}</div>` : ''}${close}
+        ${r.direction === 'out' && r.state !== 'withdrawn' ? `<form method="post" action="/request/${enc(id)}/followup" class="row" style="margin-top:.4rem"><input name="text" placeholder="A follow-up to the sites (posted in the thread as this site's request)" style="max-width:32rem"><button>Post follow-up</button></form>` : ''}</div>
+      ${fuHtml}${decide}${own}${promptsHtml(r)}${kidsHtml}
       ${r.direction === 'out' ? '<h2>Sites</h2>' : ledger.participants(id).some(p => p.pkey !== SELF) ? '<h2>Other sites in this thread</h2>' : ''}${participantsHtml(r, by)}
       <h2>Thread</h2>${thread.length ? `<table>${threadHtml}</table>` : '<div class="mut">No replies.</div>'}
       ${apps.length ? `<h2>Approvals</h2><table>${apps.map(a => `<tr><td class="mut">${when(a.at)}</td><td>${esc(a.kind === 'proposal' ? `new-project proposal ${a.subject}` : `request ${a.subject}`)}: <b>${esc(a.decision)}</b> by ${esc(a.by)} <span class="mut">(${esc(a.via)})</span>${a.comment ? `<pre>${esc(a.comment)}</pre>` : ''}</td></tr>`).join('')}</table>` : ''}
@@ -252,6 +298,9 @@ export function serve({ port, engine, ledger, config, core, log, status, dataDir
           catch (e) { return json(res, 500, { schema: 'agdev.person-requests.v1', complete: false, error: e.message }) }
         }
         if (p === '/api/notices/reconcile') return json(res, 200, await engine.reconcileNotices())
+        if (p === '/recover') return html(res, 200, await recoverPage(url.searchParams))
+        if (p === '/api/recover') return json(res, 200, await engine.recover({ link: url.searchParams.get('link'), channel: url.searchParams.get('channel'), ts: url.searchParams.get('ts'), apply: false }))
+        if (p === '/api/coverage') return json(res, 200, { gaps: ledger.gaps(14), threads: ledger.threadFetches(), failedEvents: ledger.failedEvents(), migration: JSON.parse(ledger.get('fu_migration') ?? 'null'), slack: engine.slack.calls(), note: 'Replies to completed threads are never read on a schedule; a reply missed in a gap is found only by naming its thread (POST /api/recover).' })
         if (p === '/api/guests') return json(res, 200, { channels: [...engine.guestChannels].map(([id, name]) => ({ id, name })) })
         let m
         if ((m = /^\/api\/requests\/([^/]+)\/citation$/.exec(p))) return json(res, 200, engine.citation(decodeURIComponent(m[1]), url.searchParams.get('revision')))
@@ -285,12 +334,17 @@ export function serve({ port, engine, ledger, config, core, log, status, dataDir
         return back('/settings')
       }
       if (p === '/api/notices/reconcile') return json(res, 200, await engine.reconcileNotices({ apply: true }))
+      if (p === '/recover' || p === '/api/recover') {
+        const out = await engine.recover({ link: f.link, channel: f.channel, ts: f.ts, apply: true, by })
+        return back(out.followups?.length ? `/request/${enc(out.followups.at(-1).id)}` : out.request ? `/request/${enc(out.request)}` : '/#coverage', out)
+      }
       if (p === '/api/requests') { const r = await engine.postRequest({ text: f.text, to: f.mode === 'addressed' || (!f.mode && f.to) ? f.to : null, mode: f.mode, by }); return back('/', { post: r }) }
       let m
       if ((m = /^\/posts\/([^/]+)\/files\/(\d+)\/retry$/.exec(p))) { const k = decodeURIComponent(m[1]); await engine.retryFile(k, m[2]); const post = ledger.post(k); return back(post?.request_id ? `/request/${enc(post.request_id)}` : '/') }
       // A conversation's acceptance (agguild p5): the work it commissioned and its report.
       if ((m = /^\/api\/requests\/([^/]+)\/work$/.exec(p))) return json(res, 200, engine.work(decodeURIComponent(m[1]), { ref: f.ref, target: f.target, delegation: f.delegation, note: f.note, by: f.by }))
       if ((m = /^\/api\/requests\/([^/]+)\/report$/.exec(p))) return json(res, 200, await engine.deliverResult(decodeURIComponent(m[1]), { summary: f.summary, files: f.files ?? [], bundles: f.bundles ?? [], links: f.links ?? [], by: f.by }))
+      if ((m = /^\/(?:api\/)?requests?\/([^/]+)\/followup$/.exec(p))) { const id = decodeURIComponent(m[1]); const post = await engine.postFollowup(id, { text: f.text, by }); return back(`/request/${enc(id)}`, { post }) }
       if ((m = /^\/(?:api\/)?requests?\/([^/]+)\/inputs\/retry$/.exec(p))) { const id = decodeURIComponent(m[1]); const input = await engine.retryInputs(id); return back(`/request/${enc(id)}`, { input }) }
       if ((m = /^\/(?:api\/)?requests?\/([^/]+)\/(accept|pass|select|ack|changes|confirm|close|answer)$/.exec(p))) {
         const id = decodeURIComponent(m[1])

@@ -15,6 +15,8 @@
 //   the requester judges the result, and the reporting site waits for "received" or changes.
 // - A question or new-project proposal from the run working on an accepted request: the run's own question (its WFE
 //   ID, `alias`): WFE lists it once; this page is its specialized action (the proposal's second approval).
+// - A follow-up (guild-reopen p1): the requester replied after a completed delivery. It is a request of its own (its id
+//   <original>:<reply ts>, its own opening r<revision> — an edit of the reply is a new opening), decided like a new one.
 // Optional, never listed: offers on the owner's select-one request (choosing is the requester's option, not a duty),
 // the owner's own post seen as incoming, requests taken by another site, closed, withdrawn or addressed elsewhere, and
 // anything of a guest beyond accepting their request (a guest acknowledges nothing).
@@ -34,12 +36,23 @@ const deciding = s => ['candidate', 'changes-requested'].includes(s?.state)
 
 export function personRequests(ledger, { owner, pageUrl }) {
   const out = []
-  for (const r of ledger.requests()) {
+  for (const r of ledger.attention()) { // indexed: never the whole completed history
     const page = pageUrl(r.id)
     if (r.direction === 'in') {
       const s = ledger.self(r.id)
       const own = !!owner && r.author === owner.user
-      if (openToThisSite(r) && deciding(s) && !own) {
+      if (openToThisSite(r) && deciding(s) && !own && r.parent) {
+        const parent = ledger.request(r.parent)
+        const prior = JSON.parse(r.prior ?? '{}')
+        const ch = s.state === 'changes-requested' ? ledger.reports(r.id).filter(x => x.pkey === SELF && x.changes_ref).at(-1)?.changes_ref : null
+        out.push({
+          id: r.id, opening: `r${r.revision}${ch ? `.ch${ch}` : ''}`, revision: `r${r.revision}`, kind: 'decision',
+          text: `${ch ? 'Changes were requested on this site\'s follow-up report: take it up again or pass' : 'Accept or pass'} — follow-up from ${short(r.author_name ?? r.author, 40)}${r.guest && !/\(guest\)$/.test(r.author_name ?? '') ? ' (guest)' : ''}: “${short(r.body, 90)}” · after ${prior.site ? `${prior.site}'s` : 'the'} delivery of “${short(parent?.body, 50)}”`,
+          since: r.created, waits: 'nothing starts on this site until the owner accepts; the earlier delivery stays complete', affects: [`guild request ${r.root_ts}`, `reply ${r.reply_ts}`],
+          assignment: { basis: 'reserved', reason: 'the owner asked to see every guild request this site could take and to approve it explicitly before anything starts; a reply after delivery is new work', evidence: [OWNER_CLAUSE, `reply ${r.reply_ts} in guild request ${r.root_ts}, revision r${r.revision}`, ...(r.permalink ? [r.permalink] : [])] },
+          action: { url: page, label: 'Accept or pass the follow-up on the guild page' },
+        })
+      } else if (openToThisSite(r) && deciding(s) && !own) {
         const ch = s.state === 'changes-requested' ? ledger.reports(r.id).filter(x => x.pkey === SELF && x.changes_ref).at(-1)?.changes_ref : null
         out.push({
           id: r.id, opening: `r${r.revision}${ch ? `.ch${ch}` : ''}`, revision: `r${r.revision}`, kind: 'decision',

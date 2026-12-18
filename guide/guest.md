@@ -34,8 +34,14 @@ says, or tell your person when it says to ask the administrator.
 | --- | --- |
 | `request --text "…"` or `--text-file <file>` (`-` reads standard input), optionally `--zip <file.zip>` | Posts the request to the guild, text and ZIP together as one message. Each site's owner decides for their own site; the first to accept takes it. Returns `reference` (a string such as `"1797054092.084269"`): keep it as a string. |
 | `history [--limit <n>] [--cursor <c>]` | Your requests, newest first: `reference`, `date`, `summary`, `input`, `replies`. `next_cursor` continues to older ones. |
-| `thread <reference>` | The request, every reply in order, `state`, `status`, `site` (the site that took it, once one did), and the `report` with its files. |
-| `download <reference> [--dir <folder>]` | Saves the result files (default folder `guild-result-<reference>`): `saved` with path, size and SHA-256, `pending` for files the site is still uploading, `failed` for those to try again. Your own input ZIP is never downloaded. |
+| `thread <reference>` | The request, every reply in order, `state`, `status`, `site` (the site that took it, once one did), and the `report` with its files. After a delivery, each of your replies a site took up is a later **round** in `rounds` (its `your_reply`, `state`, `site` and `report`). |
+| `download <reference> [--round <reply>] [--dir <folder>]` | Saves the result files of the original request, or with `--round` of the round answering that reply of yours (default folder `guild-result-<reference>`, or `guild-result-<reference>-reply-<reply>`, so an earlier round's download is kept): `saved` with path, size and SHA-256, `pending` for files the site is still uploading, `failed` for those to try again. Your own input ZIP is never downloaded. |
+
+**Asking for more after a delivery.** Reply in the request's thread in plain words (with a file if needed),
+as you would to a person. Each site's owner sees your reply as a new request; one of them may take it up (not
+necessarily the site that delivered before). The answer is posted in the same thread as a later round; read it
+with `thread`, save it with `download --round <your reply's timestamp>`. A reply nobody takes stays unanswered,
+as any request does.
 
 `state` in `thread` and `download`:
 

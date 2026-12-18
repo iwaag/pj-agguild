@@ -96,6 +96,17 @@ CREATE TABLE IF NOT EXISTS inputs (
   PRIMARY KEY (request_id, revision, file_id));
 `
 
+// Schema 4 (guild-reopen p1): a follow-up is a request row of its own (requests.parent = the original's id,
+// reply_ts = the requester's reply), so every request operation works on it by its id. Thread fetches, coverage gaps.
+const SCHEMA4 = `
+CREATE TABLE IF NOT EXISTS thread_fetch (
+  channel TEXT NOT NULL, root_ts TEXT NOT NULL, reason TEXT NOT NULL, state TEXT NOT NULL, cursor TEXT, pages INTEGER NOT NULL DEFAULT 0,
+  attempts INTEGER NOT NULL DEFAULT 0, next_at TEXT NOT NULL, result TEXT, error TEXT, requested TEXT NOT NULL, updated TEXT NOT NULL,
+  PRIMARY KEY (channel, root_ts));
+CREATE TABLE IF NOT EXISTS gaps (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, started TEXT NOT NULL, ended TEXT, detail TEXT);
+`
+
 export const now = () => new Date().toISOString()
 export const SELF = 'self'
 
@@ -107,6 +118,7 @@ export class Ledger {
     this.db.exec(SCHEMA)
     this.db.exec(SCHEMA2)
     this.db.exec(SCHEMA3)
+    this.db.exec(SCHEMA4)
     this.upgrade()
   }
   q(sql) { return this.db.prepare(sql) }
@@ -126,6 +138,20 @@ export class Ledger {
     // acceptance id, the conductor's continuation) instead of the automatic intake.
     for (const [table, c] of [['requests', 'ref'], ['requests', 'taken_by'], ['revisions', 'decl'], ['files', 'sha256'], ['participants', 'approved_inputs'], ['participants', 'conversation'], ['requests', 'notice_rev']])
       if (!this.cols(table).has(c)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${c} TEXT`)
+    // guild-reopen p1: follow-ups (parent, reply_ts, prior delivery, a change after acceptance), the files and metadata
+    // a message carried (NULL: not known, e.g. stored before), an event's retries; indexed lookups by thread and reply.
+    for (const [table, c, t] of [['requests', 'parent', 'TEXT'], ['requests', 'reply_ts', 'TEXT'], ['requests', 'prior', 'TEXT'], ['requests', 'changed', 'TEXT'],
+      ['messages', 'files', 'TEXT'], ['messages', 'meta', 'TEXT'], ['reports', 'followup', 'TEXT'],
+      ['events', 'attempts', 'INTEGER NOT NULL DEFAULT 0'], ['events', 'retry_at', 'TEXT']])
+      if (!this.cols(table).has(c)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${c} ${t}`)
+    this.db.exec(`CREATE INDEX IF NOT EXISTS requests_root ON requests(channel, root_ts);
+      CREATE INDEX IF NOT EXISTS requests_parent ON requests(parent);
+      CREATE UNIQUE INDEX IF NOT EXISTS requests_reply ON requests(team, channel, root_ts, reply_ts) WHERE reply_ts IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS requests_state ON requests(state);
+      CREATE INDEX IF NOT EXISTS requests_notice ON requests(notice_id);
+      CREATE INDEX IF NOT EXISTS messages_thread ON messages(channel, thread_ts);
+      CREATE INDEX IF NOT EXISTS events_pending ON events(processed);
+      CREATE INDEX IF NOT EXISTS prompts_open ON prompts(state);`)
     if (Number(this.get('schema') ?? 1) >= 2) return
     this.tx(() => {
       for (const r of this.q('SELECT * FROM requests').all()) {
@@ -171,14 +197,35 @@ export class Ledger {
     const r = this.q('INSERT OR IGNORE INTO events(event_key, source, received, payload) VALUES(?,?,?,?)').run(key, source, now(), JSON.stringify(payload))
     return r.changes > 0
   }
-  pendingEvents() { return this.q('SELECT * FROM events WHERE processed=0 ORDER BY id LIMIT 200').all() }
+  // Due events in arrival order. A failed event stays pending with a later retry (five tries, then it is kept with its
+  // error, shown on the page): a stored reply is never dropped before it was classified or durably handed on.
+  pendingEvents() { return this.q('SELECT * FROM events WHERE processed=0 AND (retry_at IS NULL OR retry_at<=?) ORDER BY id LIMIT 200').all(now()) }
   markEvent(id, error = null) { this.q('UPDATE events SET processed=1, error=? WHERE id=?').run(error, id) }
+  retryEvent(row, error) {
+    const n = (row.attempts ?? 0) + 1
+    if (n >= 5) return this.q('UPDATE events SET processed=1, attempts=?, error=? WHERE id=?').run(n, `gave up after ${n} tries: ${error}`, row.id)
+    this.q('UPDATE events SET attempts=?, error=?, retry_at=? WHERE id=?').run(n, error, new Date(Date.now() + 30_000 * 2 ** n).toISOString(), row.id)
+  }
+  failedEvents() { return this.q("SELECT id, event_key, source, received, attempts, error FROM events WHERE error IS NOT NULL AND (processed=0 OR error LIKE 'gave up%') ORDER BY id DESC LIMIT 50").all() }
 
   message(channel, ts) { return this.q('SELECT * FROM messages WHERE channel=? AND ts=?').get(channel, ts) }
   thread(channel, rootTs) { return this.q('SELECT * FROM messages WHERE channel=? AND thread_ts=? AND ts<>? ORDER BY ts').all(channel, rootTs, rootTs) }
 
   request(id) { return this.q('SELECT * FROM requests WHERE id=?').get(id) }
-  requestByRoot(channel, ts) { return this.q('SELECT * FROM requests WHERE channel=? AND root_ts=?').get(channel, ts) }
+  // The original request of a thread (indexed); a follow-up shares the root and is found by its reply.
+  requestByRoot(channel, ts) { return this.q('SELECT * FROM requests WHERE channel=? AND root_ts=? AND parent IS NULL').get(channel, ts) }
+  followupByReply(channel, replyTs) { return this.q('SELECT * FROM requests WHERE channel=? AND reply_ts=?').get(channel, replyTs) }
+  followups(parentId) { return this.q('SELECT * FROM requests WHERE parent=? ORDER BY reply_ts').all(parentId) }
+  // What the owner may be needed for, or a notice may still be up: never the whole completed history.
+  attention() {
+    return this.q(`SELECT * FROM requests WHERE notice_state='active'
+      OR (direction='in' AND state IN ('candidate','changes-requested','offered','selected','accepting','started','ready','running','reporting','reported'))
+      OR (direction='out' AND state NOT IN ('withdrawn','received'))
+      OR id IN (SELECT request_id FROM prompts WHERE state='open')
+      OR id IN (SELECT request_id FROM reports WHERE ack_ref IS NULL AND changes_ref IS NULL AND pkey<>'self')
+      ORDER BY root_ts DESC, reply_ts DESC`).all()
+  }
+  requestByNotice(nid) { return this.q('SELECT * FROM requests WHERE notice_id=?').get(nid) }
   requests() { return this.q('SELECT * FROM requests ORDER BY root_ts DESC').all() }
   // Requests whose thread is still read: incoming ones not ended here (a guest's ends at 'delivered': its report and
   // every promised file shared, with no acknowledgement to wait for), outgoing ones until every report is acknowledged
@@ -240,4 +287,29 @@ export class Ledger {
   post(key) { return this.q('SELECT * FROM posts WHERE key=?').get(key) }
   undelivered() { return this.q("SELECT * FROM posts WHERE state IN ('pending','uncertain','files') ORDER BY created").all() }
   postsOf(id) { return this.q('SELECT * FROM posts WHERE request_id=? ORDER BY created').all(id) }
+
+  // ---- thread fetches (guild-reopen p1): one row per thread, coalesced; page progress and retries persisted ----
+  queueThread(channel, rootTs, reason) {
+    const t = this.thread_(channel, rootTs)
+    if (t && ['queued', 'fetching'].includes(t.state)) return t
+    this.q(`INSERT INTO thread_fetch(channel, root_ts, reason, state, cursor, pages, attempts, next_at, requested, updated) VALUES(?,?,?,'queued',NULL,0,0,?,?,?)
+      ON CONFLICT(channel, root_ts) DO UPDATE SET reason=excluded.reason, state='queued', cursor=NULL, pages=0, attempts=0, next_at=excluded.next_at, error=NULL, requested=excluded.requested, updated=excluded.updated`)
+      .run(channel, rootTs, reason, now(), now(), now())
+    return this.thread_(channel, rootTs)
+  }
+  thread_(channel, rootTs) { return this.q('SELECT * FROM thread_fetch WHERE channel=? AND root_ts=?').get(channel, rootTs) }
+  dueThreads() { return this.q("SELECT * FROM thread_fetch WHERE state IN ('queued','fetching') AND next_at<=? ORDER BY next_at LIMIT 20").all(now()) }
+  threadFetches() { return this.q("SELECT * FROM thread_fetch WHERE state<>'done' OR updated>? ORDER BY updated DESC LIMIT 50").all(new Date(Date.now() - 86400_000).toISOString()) }
+  updateThread(channel, rootTs, fields) {
+    const keys = Object.keys(fields)
+    this.q(`UPDATE thread_fetch SET ${keys.map(k => `${k}=?`).join(', ')}, updated=? WHERE channel=? AND root_ts=?`).run(...keys.map(k => fields[k] ?? null), now(), channel, rootTs)
+  }
+
+  // ---- coverage gaps (guild-reopen p1, for p2): intervals in which a socket event may have been missed ----
+  openGap(kind, started, detail) {
+    if (this.q('SELECT 1 FROM gaps WHERE ended IS NULL').get()) return
+    this.q('INSERT INTO gaps(kind, started, detail) VALUES(?,?,?)').run(kind, started ?? now(), detail ?? null)
+  }
+  closeGap(at) { this.q('UPDATE gaps SET ended=? WHERE ended IS NULL').run(at ?? now()) }
+  gaps(days = 14) { return this.q('SELECT * FROM gaps WHERE ended IS NULL OR ended>? ORDER BY id DESC LIMIT 100').all(new Date(Date.now() - days * 86400_000).toISOString()) }
 }

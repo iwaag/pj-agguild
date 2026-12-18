@@ -70,6 +70,11 @@ whoever writes them.
 | requester | `Received: <site>` | that site's report reached the requester |
 | requester | `Changes requested for <site>: …` | the requester wants more from that site; the parties agree on the next scope |
 
+| requester | any other reply after a delivery | a **follow-up**: a new decision for each site that may take it (below) |
+| site | `Follow-up accepted by <site> (reply <ts>): …` | the site takes up that reply; the first such post naming the reply takes it |
+| site | `Follow-up withdrawn by <site> (reply <ts>): …` | another site's acceptance of the same reply came first |
+| site | `Follow-up report from <site> (reply <ts>): …` | the result for that reply; files follow in the thread |
+
 Plain `Received` (or `Changes requested: …`) without a site still works when only one report is waiting.
 When several are, name the site, or the requester's site associates the reply with a report on its page.
 A requester who writes in other words ("go ahead, B", "thanks, got it") is still understood by people: a
@@ -127,6 +132,21 @@ command words are English in every language; everything after them is kept exact
    a result.
 7. The requester acknowledges each report. On an open-to-all request, a report can be acknowledged while
    another site is still working.
+8. **Follow-ups.** When the requester replies in the thread after a completed delivery (a guest's: the report and
+   every file it promised; otherwise: the requester's `Received`), each site that may take it under the original
+   addressing gets that reply as a **new decision**, on its page, in WFE's 対応待ち and as a notice. The earlier
+   delivery stays complete. Nothing starts before an owner accepts; an owner may pass it, which posts nothing (a
+   "thanks" is simply passed). Any eligible site may take it — not only the one that delivered before; a greeting
+   naming that site pins nothing. Acceptance re-reads the thread and posts `Follow-up accepted by <site> (reply
+   <ts>)`; for a guest's or a select-one request the first such post naming the reply takes it, and the others
+   retire their decision (an open-to-all request lets every accepting site do it). The work receives the new
+   words as its request, with the original request, its input and the earlier result as labelled context. The
+   result is posted as `Follow-up report from …` with its own files, in the same thread. A later reply can open
+   another round. An edit of a pending reply is a new revision (decide again); a deletion withdraws it; a change
+   after acceptance is flagged to the owner and the accepted text stays as approved. Owner commands in Slack do
+   not apply to follow-ups.
+   A site whose service predates follow-ups reads these posts as plain replies and simply offers no follow-up.
+   This site's own requests can post a follow-up from its request page (`POST …/requests/<id>/followup`).
 
 ## Guests
 

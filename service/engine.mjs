@@ -11,6 +11,10 @@
 //   a guest's request (requests.guest): candidate → accepting → started → running → reporting → reported →
 //   delivered (the report and every promised file shared; a guest acknowledges nothing). A guest's request goes to
 //   every site in the channel; the first acceptance in the thread takes it: candidate → taken, accepting → taken
+// A follow-up (guild-reopen p1): the requester's ordinary reply after a completed delivery is a request row of its own
+//   (id <original id>:<reply ts>, parent, reply_ts, prior = the delivery it follows), with this site's own part:
+//   candidate → passed | taken (another site's "Follow-up accepted by … (reply <ts>)" first) | withdrawn (reply deleted)
+//   candidate → Accept → accepting → started/ready → … → delivered | reported → received, as any request.
 // Outgoing request (this site asks): one participant per answering site (keyed by its Slack identity):
 //   offered → selected → working → reported (each report acknowledged on its own); the request: posted → offered →
 //   in-progress → reported → received, and recruitment open → closed.
@@ -18,7 +22,8 @@ import { readFileSync, statSync, mkdirSync, writeFileSync, renameSync } from 'no
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import { now, SELF } from './ledger.mjs'
-import { replyKind, rootOf, fmt, submissionText, cleanSite, commandOf } from './guild.mjs'
+import { replyKind, rootOf, fmt, submissionText, cleanSite, commandOf, followupKind, followupSubmissionText } from './guild.mjs'
+import { classify, viewOf, viewOfRow } from './followup.mjs'
 import { zip } from './zip.mjs'
 import { noticeIdOf, noticeWanted, personRequests } from './obligations.mjs'
 
@@ -94,13 +99,15 @@ export class Engine {
       for (let rows = this.ledger.pendingEvents(); rows.length; rows = this.ledger.pendingEvents()) {
         for (const row of rows) {
           try { const p = JSON.parse(row.payload); await this.apply(p.event, p.team); this.ledger.markEvent(row.id) }
-          catch (e) { this.log(`event ${row.event_key}: ${e.stack ?? e.message}`); this.ledger.markEvent(row.id, e.message) }
+          catch (e) { this.log(`event ${row.event_key}: ${e.stack ?? e.message}`); this.ledger.retryEvent(row, e.message) }
         }
       }
     } finally { this.busy = false }
   }
 
   async apply(ev, team) {
+    if (ev?.type === 'agguild_thread') return this.threadComplete(ev)
+    if (ev?.type === 'message' && ev.__thread) return this.threadMessage(ev.channel, ev)
     if (ev?.type === 'message' && ev.channel_type === 'group' && ev.channel !== this.channel && !this.guestChannels.has(ev.channel)) {
       this.guestChannels.set(ev.channel, ev.channel)
       this.refreshGuestChannels().catch(e => this.log(`guest channels: ${e.message}`))
@@ -121,7 +128,7 @@ export class Engine {
     return n
   }
 
-  async message(channel, m) {
+  async message(channel, m, { quiet = false } = {}) {
     if (this.ledger.message(channel, m.ts)) return
     const isRoot = !m.thread_ts || m.thread_ts === m.ts
     const mine = m.user === this.me.user || (m.bot_id && m.bot_id === this.me.bot)
@@ -130,19 +137,30 @@ export class Engine {
     const g = this.isGuestChannel(channel)
     const cmd = !g && !isRoot && !mine ? commandOf(m.text, this.me.user) : null
     const k = isRoot ? { kind: 'root', site: null } : cmd ? { kind: 'command', site: null } : g && !mine ? { kind: 'comment', site: null } : replyKind(m.text)
-    this.ledger.q('INSERT OR IGNORE INTO messages(channel, ts, thread_ts, user, bot_id, text, edited, kind, site, seen) VALUES(?,?,?,?,?,?,?,?,?,?)')
-      .run(channel, m.ts, m.thread_ts ?? null, author ?? null, m.bot_id ?? null, m.text ?? '', m.edited?.ts ?? null, k.kind, k.site, now())
+    this.storeMessage(channel, m, k)
     if (isRoot) return g ? this.guestRoot(channel, m, mine) : this.root(channel, m, mine)
     const r = this.ledger.requestByRoot(channel, m.thread_ts)
-    if (!r) return
+    if (!r) return this.unknownThread(channel, m, { quiet })
     if (mine) return this.ownPostSeen(m)
-    if (r.guest || g) return this.guestReply(r, m)
-    if (m.files?.length) this.filesSeen(r, m)
-    if (cmd) return this.command(r, m, cmd)
-    return r.direction === 'in' ? this.incomingReply(r, m, k) : this.outgoingReply(r, m, k)
+    const fu = followupKind(m.text, m.metadata)
+    if (fu) return this.followupSeen(r, m, fu)
+    if (r.guest || g) await this.guestReply(r, m)
+    else {
+      if (m.files?.length) this.filesSeen(r, m)
+      if (cmd) return this.command(r, m, cmd)
+      await (r.direction === 'in' ? this.incomingReply(r, m, k) : this.outgoingReply(r, m, k))
+    }
+    return this.considerReply(r, m, { quiet })
   }
 
-  async root(channel, m, mine) {
+  // A message as stored: its files and metadata as they came (a reply's follow-up classification reads them).
+  storeMessage(channel, m, k) {
+    this.ledger.q('INSERT OR IGNORE INTO messages(channel, ts, thread_ts, user, bot_id, text, edited, kind, site, seen, files, meta) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)')
+      .run(channel, m.ts, m.thread_ts ?? null, m.user ?? m.bot_id ?? null, m.bot_id ?? null, m.text ?? '', m.edited?.ts ?? null, k.kind, k.site, now(), JSON.stringify(viewOf(m).files), m.metadata ? JSON.stringify(m.metadata) : null)
+  }
+
+  // adopt (a root seen late in a thread read again, already taken or answered elsewhere): {state, taken_by}; no decision.
+  async root(channel, m, mine, adopt = null) {
     const id = this.rid(channel, m.ts)
     if (this.ledger.request(id)) return
     if (mine) return this.ownPostSeen(m) // a request this site posted; its row was made at posting
@@ -151,14 +169,15 @@ export class Engine {
     const parsed = rootOf(m.text ?? '', { myBotUser: this.me.user, mySite: this.site })
     const { to, from, body, mode } = parsed
     const permalink = await this.slack.call('chat.getPermalink', { channel, message_ts: m.ts }).then(j => j.permalink).catch(() => null)
-    const state = to && to !== this.site ? 'other-site' : 'candidate'
+    const state = to && to !== this.site ? 'other-site' : adopt?.state ?? 'candidate'
     this.ledger.tx(() => {
       this.ledger.q(`INSERT INTO requests(id, direction, team, channel, root_ts, author, author_name, author_site, to_site, mode, text, body, state, created, updated, permalink, ref)
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, 'in', this.me.team, channel, m.ts, m.user ?? m.bot_id, null, from, to, mode, m.text ?? '', body, state, now(), now(), permalink, parsed.ref)
       this.ledger.q('INSERT INTO revisions(request_id, revision, text, at, decl) VALUES(?,?,?,?,?)').run(id, 1, body, now(), declOf(parsed))
       this.ledger.part(id, SELF, { state, site: this.site })
+      if (adopt?.taken_by) this.ledger.q('UPDATE requests SET taken_by=? WHERE id=?').run(adopt.taken_by, id)
     })
-    if (state === 'candidate') this.inputsSeen(id, 1, m, parsed)
+    if (state === 'candidate' || adopt) this.inputsSeen(id, 1, m, parsed)
     this.ledger.update(id, { author_name: await this.name(m.user) ?? (from ? `${from}'s bot` : m.bot_id) })
     this.ledger.log(id, state === 'other-site' ? `request seen, addressed to ${to}: kept in the list, nothing to decide here` : `request seen (${mode === 'addressed' ? `addressed to ${this.site}` : mode === 'all' ? 'open to all: every accepting site starts' : 'open: sites offer, the requester selects'})`)
     if (state === 'candidate') { await this.noticeDecision(id); await this.promptAccept(id) }
@@ -167,7 +186,7 @@ export class Engine {
   // A root in a guest channel is a request to every site whose bot is in the channel, whoever there posted it (who is
   // in the channel is the administrator's decision; whether to take it is each owner's). The first site whose
   // acceptance reaches the thread takes it; the others close their part. A post addressed to another site is no request here.
-  async guestRoot(channel, m, mine) {
+  async guestRoot(channel, m, mine, adopt = null) {
     const id = this.rid(channel, m.ts)
     if (this.ledger.request(id)) return
     if (mine) return this.ownPostSeen(m)
@@ -182,11 +201,12 @@ export class Engine {
     const permalink = await this.slack.call('chat.getPermalink', { channel, message_ts: m.ts }).then(j => j.permalink).catch(() => null)
     this.ledger.tx(() => {
       this.ledger.q(`INSERT INTO requests(id, direction, team, channel, root_ts, author, author_name, author_site, to_site, mode, text, body, state, created, updated, permalink, guest)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, 'in', this.me.team, channel, m.ts, m.user ?? m.bot_id, `${gname} (guest)`, gname, null, 'guest', m.text ?? '', body, 'candidate', now(), now(), permalink, gname)
-      this.ledger.q('UPDATE requests SET ref=? WHERE id=?').run(parsed.ref, id)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, 'in', this.me.team, channel, m.ts, m.user ?? m.bot_id, `${gname} (guest)`, gname, null, 'guest', m.text ?? '', body, adopt?.state ?? 'candidate', now(), now(), permalink, gname)
+      this.ledger.q('UPDATE requests SET ref=?, taken_by=? WHERE id=?').run(parsed.ref, adopt?.taken_by ?? null, id)
       this.ledger.q('INSERT INTO revisions(request_id, revision, text, at, decl) VALUES(?,?,?,?,?)').run(id, 1, body, now(), declOf(parsed))
-      this.ledger.part(id, SELF, { state: 'candidate', site: this.site })
+      this.ledger.part(id, SELF, { state: adopt?.state ?? 'candidate', site: this.site })
     })
+    if (adopt) { this.inputsSeen(id, 1, m, parsed); return }
     this.ledger.log(id, `guest request seen: from ${gname} in the guest channel${chName && chName !== channel ? ` #${chName}` : ` ${channel}`}, for every site in the channel; decided on this page only, and the first acceptance in the thread takes it`)
     this.inputsSeen(id, 1, m, parsed)
     await this.noticeDecision(id)
@@ -210,6 +230,7 @@ export class Engine {
 
   // Whether a revision's input is whole: every attached file kept here, and what the request declares among them.
   inputs(r, revision = r.revision) {
+    if (r.parent) return this.followupInputs(r, revision)
     const decl = JSON.parse(this.ledger.revision(r.id, revision)?.decl ?? 'null')?.input ?? null
     const files = this.ledger.inputs(r.id, revision)
     const waiting = files.filter(f => f.state !== 'stored')
@@ -219,7 +240,11 @@ export class Engine {
     else if (decl && !files.some(f => f.sha256 === decl.sha256 && f.size === decl.size)) problem = `the attached file is not the one the request declares (${decl.name}, ${decl.size} bytes, sha256 ${decl.sha256.slice(0, 12)}…)`
     return { decl, files, complete: !problem, problem }
   }
-  fileUrl(id, fid) { return new URL(`request/${enc(id)}/file/${enc(fid)}`, this.config.get().publicUrl ?? 'http://localhost/').toString() }
+  fileUrl(id, fid) {
+    const f = this.ledger.file(fid)
+    if (f && f.request_id !== id) id = f.request_id // a follow-up's original input or earlier result is served under its own request
+    return new URL(`request/${enc(id)}/file/${enc(fid)}`, this.config.get().publicUrl ?? 'http://localhost/').toString()
+  }
 
   // The input files of a revision with this site's URLs, for a tool that fetches and verifies them (ponderer's
   // tools/guild inputs --request): the frozen list of the acceptance when that revision was approved, else the
@@ -231,7 +256,7 @@ export class Engine {
     const rev = revision == null || revision === '' ? (s?.approved_revision ?? r.revision) : Number(String(revision).replace(/^r/i, ''))
     if (s?.approved_revision === rev && s.approved_inputs) return { id, revision: rev, approved: true, files: JSON.parse(s.approved_inputs).map(f => ({ name: f.name, size: f.size, sha256: f.sha256, url: f.url })) }
     const input = this.inputs(r, rev)
-    return { id, revision: rev, approved: false, complete: input.complete, problem: input.problem, files: input.files.filter(f => f.state === 'stored').map(f => ({ name: f.name, size: f.size, sha256: f.sha256, url: this.fileUrl(id, f.file_id) })) }
+    return { id, revision: rev, approved: false, complete: input.complete, problem: input.problem, files: input.files.filter(f => f.state === 'stored').map(f => ({ name: f.name, size: f.size, sha256: f.sha256, url: this.fileUrl(id, f.file_id), ...(f.origin ? { origin: f.origin } : {}) })) }
   }
 
   // This acceptance's report post (key, state, files) when there is one.
@@ -257,14 +282,30 @@ export class Engine {
     return {
       id, site: this.site, revision: rev, current: r.revision, stale: rev !== r.revision,
       mode: r.mode, requester: r.author_name ?? r.author, requesterSite: r.guest ? null : r.author_site, guest: r.guest ?? null,
-      source, posted: new Date(Number(r.root_ts) * 1000).toISOString(), page: this.pageUrl(id),
+      source, posted: new Date(Number(r.reply_ts ?? r.root_ts) * 1000).toISOString(), page: this.pageUrl(id),
       text: row.text, declared: input.decl,
-      inputs: input.files.map(f => ({ name: f.name, size: f.size, sha256: f.sha256 ?? null, kept: f.state === 'stored' })),
+      inputs: input.files.map(f => ({ name: f.name, size: f.size, sha256: f.sha256 ?? null, kept: f.state === 'stored', ...(f.origin ? { origin: f.origin } : {}) })),
       inputComplete: input.complete, inputProblem: input.problem,
-      state: s?.state ?? r.state, takenBy: r.taken_by ?? null, deleted: !!this.ledger.message(r.channel, r.root_ts)?.deleted,
+      state: s?.state ?? r.state, takenBy: r.taken_by ?? null, deleted: !!this.ledger.message(r.channel, r.reply_ts ?? r.root_ts)?.deleted,
+      followup: r.parent ? this.followupContext(r) : null,
       acceptance: s?.approved_revision ? { revision: s.approved_revision, by: s.approved_by, at: s.approved_at, route: acc ? 'conversation' : 'intake', intake: acc ? null : s.intake, conversation: acc, run: s.run_ref ?? null,
         inputs: JSON.parse(s.approved_inputs ?? '[]').map(f => ({ name: f.name, size: f.size, sha256: f.sha256 })),
         work: JSON.parse(s.children ?? '[]'), report: this.reportOf(id, s) } : null,
+    }
+  }
+
+  // What a follow-up continues (guild-reopen p1), shown apart from its new words: the original request and the
+  // delivery the reply follows.
+  followupContext(r) {
+    const parent = this.ledger.request(r.parent)
+    const prior = JSON.parse(r.prior ?? '{}')
+    return {
+      parent: r.parent, reply: r.reply_ts, link: r.permalink, changed: r.changed ? JSON.parse(r.changed) : null,
+      original: parent ? { id: parent.id, revision: parent.revision, text: parent.body, page: this.pageUrl(parent.id), link: parent.permalink, state: this.ledger.self(parent.id)?.state ?? parent.state,
+        inputs: this.ledger.inputs(parent.id, parent.revision).map(f => ({ name: f.name, size: f.size, sha256: f.sha256 ?? null })) } : null,
+      prior: { site: prior.site ?? null, bySelf: prior.site === this.site, report: prior.report_ts ?? null, completed: prior.ts ? new Date(Number(prior.ts) * 1000).toISOString() : null,
+        followup: prior.followup ?? null, acknowledged: !!prior.acked, files: (prior.files ?? []).map(f => ({ name: f.name, size: f.size })), text: prior.text ?? null },
+      siblings: parent ? this.ledger.followups(parent.id).filter(f => f.id !== r.id).map(f => ({ id: f.id, reply: f.reply_ts, state: this.ledger.self(f.id)?.state ?? f.state, text: short(f.body, 120) })) : [],
     }
   }
 
@@ -277,11 +318,30 @@ export class Engine {
     return m
   }
 
+  // A follow-up before its acceptance: the root, the delivery, the reply and its files read again from Slack (the
+  // whole thread, paginated), applied in order, then classified as a socket event would be. Returns the verdict.
+  async refreshFollowup(r) {
+    const parent = this.ledger.request(r.parent)
+    const msgs = (await this.slack.all('conversations.replies', { channel: r.channel, ts: r.root_ts, include_all_metadata: true }, 'messages')).sort((a, b) => tsNum(a.ts) - tsNum(b.ts))
+    if (!msgs.some(m => m.ts === r.root_ts)) { await this.deleted(r.channel, r.root_ts); return { ok: false, why: 'the original request is no longer in Slack' } }
+    for (const m of msgs) await this.threadMessage(r.channel, { ...m, channel: r.channel })
+    if (!msgs.some(m => m.ts === r.reply_ts)) { await this.deleted(r.channel, r.reply_ts); return { ok: false, why: 'the reply is no longer in Slack' } }
+    const x = classify(this.ledger.request(parent.id), msgs.filter(m => m.ts !== r.root_ts).map(viewOf)).replies.find(y => y.ts === r.reply_ts)
+    if (!x?.followup) return { ok: false, why: `the reply is no longer a follow-up of a completed delivery (${x?.why ?? 'not found'})` }
+    if (x.handled && x.handled.site !== this.site) { await this.takenBy(r.id, x.handled.site, x.handled.ts); return { ok: false, why: `${x.handled.site} already took it up` } }
+    const el = this.eligibleFor(this.ledger.request(parent.id))
+    if (!el.ok) return { ok: false, why: el.why }
+    const prior = JSON.parse(r.prior ?? '{}')
+    if (x.prior.ts !== prior.ts) this.ledger.update(r.id, { prior: JSON.stringify({ ...x.prior, text: short(x.prior.text, 4000) }) })
+    return { ok: true, message: msgs.find(m => m.ts === r.reply_ts) }
+  }
+
   // The owner's retry on the page: read the post again, then fetch what is not kept yet.
   async retryInputs(id) {
     const r = this.ledger.request(id)
     if (!r || r.direction !== 'in') throw fail(404, 'no such incoming request')
-    await this.refreshRoot(r)
+    if (r.parent) { await this.refreshFollowup(r); this.followupFetch(this.ledger.request(id)) }
+    else await this.refreshRoot(r)
     const cur = this.ledger.request(id)
     for (const f of this.ledger.inputs(id, cur.revision)) if (f.state !== 'stored') this.ledger.q("UPDATE files SET state='pending', updated='1970-01-01T00:00:00Z' WHERE file_id=?").run(f.file_id)
     await this.fetchFiles()
@@ -302,12 +362,12 @@ export class Engine {
   // confirmStart, which compares the two acceptances in the thread.
   async takenBy(id, site, ts) {
     const r = this.ledger.request(id)
-    if (r.mode !== 'guest') return
+    if (r.mode !== 'guest' && !r.parent) return
     if (!r.taken_by) this.ledger.update(id, { taken_by: site })
     const s = this.ledger.self(id)
     if (!['candidate', 'changes-requested'].includes(s?.state)) return
     this.setSelf(id, { state: 'taken' })
-    this.ledger.log(id, `${site} accepted this guest request first: nothing to decide here`)
+    this.ledger.log(id, `${site} accepted this ${r.parent ? 'follow-up' : 'guest request'} first: nothing to decide here`)
     this.closePrompts(id, 'taken')
     await this.unnotice(id, `taken by ${site}`)
   }
@@ -320,6 +380,7 @@ export class Engine {
 
   async edited(channel, m) {
     const known = this.ledger.message(channel, m.ts)
+    if (m.thread_ts && m.thread_ts !== m.ts) return this.replyEdited(channel, m, known)
     const r = this.ledger.requestByRoot(channel, m.ts)
     if (known && known.text === m.text && !(r && r.direction === 'in')) return
     if (!known || known.text !== m.text) this.ledger.q('UPDATE messages SET text=?, edited=? WHERE channel=? AND ts=?').run(m.text ?? '', m.edited?.ts ?? now(), channel, m.ts)
@@ -355,6 +416,8 @@ export class Engine {
 
   async deleted(channel, ts) {
     this.ledger.q('UPDATE messages SET deleted=1 WHERE channel=? AND ts=?').run(channel, ts)
+    const f = this.ledger.followupByReply(channel, ts)
+    if (f) return this.followupDeleted(f)
     const r = this.ledger.requestByRoot(channel, ts)
     if (!r || r.direction !== 'in') return
     const s = this.ledger.self(r.id)
@@ -364,6 +427,364 @@ export class Engine {
       this.closePrompts(r.id, 'withdrawn')
       await this.unnotice(r.id, 'the request was withdrawn')
     } else this.ledger.log(r.id, 'the requester deleted the post; work already accepted continues')
+  }
+
+  // ---- follow-ups (guild-reopen p1) ---------------------------------------------------------------------------
+  // A requester's reply after a completed delivery becomes a decision of its own. Socket events, thread reads and
+  // recovery all go through classifyThread (followup.mjs `classify`). One event never enumerates completed requests:
+  // the reply's thread is found by an indexed lookup, and only that thread is read again when the evidence is not here.
+  claimOf(r) { return r.mode === 'all' ? 'each' : 'first' } // a guest's, select-one or addressed: the first acceptance takes it
+
+  // Whether this site may take a follow-up of request r: the original addressing and access rules, nothing more. A
+  // greeting naming the previous site pins nothing.
+  eligibleFor(r) {
+    if (r.direction !== 'in') return { ok: false, why: "this site's own request" }
+    const owner = this.owner()
+    if (owner && r.author === owner.user) return { ok: false, why: "the owner's own post" }
+    if (this.ledger.message(r.channel, r.root_ts)?.deleted) return { ok: false, why: 'the request was deleted' }
+    if (r.mode === 'guest') {
+      if (!this.listens(r.channel)) return { ok: false, why: "this site's bot is no longer in the guest channel" }
+      if (r.to_site && r.to_site !== this.site) return { ok: false, why: `addressed to ${r.to_site}` }
+      return { ok: true }
+    }
+    if (r.mode === 'addressed') return r.to_site === this.site ? { ok: true } : { ok: false, why: `addressed to ${r.to_site}` }
+    if (this.ledger.self(r.id)?.state === 'other-site') return { ok: false, why: 'addressed to another site' }
+    return { ok: true }
+  }
+
+  // A reply's own link, from the root's (no Slack call).
+  replyLink(r, ts) {
+    const base = /^(https:\/\/[^/]+)\//.exec(r.permalink ?? '')?.[1]
+    return base ? `${base}/archives/${r.channel}/p${ts.replace('.', '')}?thread_ts=${r.root_ts}&cid=${r.channel}` : null
+  }
+
+  threadView(r) { return this.ledger.thread(r.channel, r.root_ts).map(viewOfRow) }
+
+  // A reply by the requester: classify its thread (unless it is already a follow-up).
+  async considerReply(r, m, { quiet = false } = {}) {
+    if (quiet || r.direction !== 'in' || (m.user ?? m.bot_id) !== r.author) return
+    if (this.ledger.followupByReply(r.channel, m.ts)) return
+    return this.classifyThread(r, { only: m.ts })
+  }
+
+  // Apply the classifier to r's thread as stored (or as just read from Slack): open each new follow-up; when the
+  // stored thread cannot tell (files not kept, or no delivery seen on a request that ended), read that one thread.
+  async classifyThread(r, { only = null, fetched = false, view = null } = {}) {
+    const c = classify(r, view ?? this.threadView(r))
+    const opened = [], skipped = []
+    const ended = !['candidate', 'accepting', 'offered', 'selected', 'started', 'ready', 'running', 'reporting'].includes(this.ledger.self(r.id)?.state ?? r.state)
+    for (const x of c.replies) {
+      if (only && x.ts !== only) continue
+      const doubt = x.why === 'unknown' || (x.why === 'before completion' && ended && !c.deliveries.length)
+      if (doubt && !fetched) {
+        const t = this.ledger.queueThread(r.channel, r.root_ts, 'evidence')
+        this.ledger.log(r.id, `the reply ${x.ts} came after this request ended here, but the delivery it follows cannot be told from what is stored (${x.need ?? 'no delivery seen'}): reading this thread again (${t.state})`)
+        queueMicrotask(() => this.fetchThreads().catch(e => this.log(`threads: ${e.message}`)))
+        skipped.push({ reply: x.ts, why: 'reading the thread again' })
+        continue
+      }
+      if (!x.followup) { if (doubt) skipped.push({ reply: x.ts, why: x.need ?? x.why }); continue }
+      const known = this.ledger.followupByReply(r.channel, x.ts)
+      if (known) { skipped.push({ reply: x.ts, why: `already ${known.id}` }); continue }
+      if (x.handled && x.handled.site !== this.site) {
+        this.ledger.log(r.id, `the reply ${x.ts} after the delivery was already taken up by ${x.handled.site} (${x.handled.kind}): not opened here`)
+        skipped.push({ reply: x.ts, why: `taken up by ${x.handled.site}` })
+        continue
+      }
+      opened.push(await this.openFollowup(r, x))
+    }
+    return { opened, skipped, deliveries: c.deliveries.length }
+  }
+
+  async openFollowup(r, x) {
+    const id = `${r.id}:${x.ts}`
+    const el = this.eligibleFor(r)
+    const state = el.ok ? 'candidate' : 'other-site'
+    const body = x.text.trim() || '(no text: see the attached files)'
+    const prior = { ...x.prior, text: short(x.prior.text, 4000) }
+    const ins = this.ledger.tx(() => {
+      const res = this.ledger.q(`INSERT OR IGNORE INTO requests(id, direction, team, channel, root_ts, author, author_name, author_site, to_site, mode, text, body, state, created, updated, permalink, guest, ref, parent, reply_ts, prior)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, 'in', r.team, r.channel, r.root_ts, r.author, r.author_name, r.author_site, r.to_site, r.mode, x.text, body, state, now(), now(), this.replyLink(r, x.ts), r.guest, r.ref, r.id, x.ts, JSON.stringify(prior))
+      if (!res.changes) return false
+      this.ledger.q('INSERT OR IGNORE INTO revisions(request_id, revision, text, at, decl) VALUES(?,?,?,?,?)').run(id, 1, body, now(), null)
+      this.ledger.part(id, SELF, { state, site: this.site })
+      return true
+    })
+    if (!ins) return id
+    this.inputsSeen(id, 1, { files: x.files }, null)
+    const when = new Date(Number(prior.ts) * 1000).toISOString()
+    this.ledger.log(r.id, `the requester replied after the delivery${prior.site ? ` by ${prior.site}` : ''} (${x.ts}): ${el.ok ? `a new decision, ${id}` : `recorded as ${id}, not for this site (${el.why})`}. This request's own delivery stays complete`)
+    this.ledger.log(id, `follow-up of ${r.id}: the requester's reply ${x.ts} after the ${prior.followup ? `follow-up ${prior.followup}` : 'original'} delivery${prior.site ? ` by ${prior.site}` : ''} (completed ${when}, ${prior.acked ? 'acknowledged' : prior.files.length ? `report ${prior.report_ts} and its ${prior.files.length} file(s)` : `report ${prior.report_ts}`}). ${el.ok ? 'Nothing starts before the owner accepts it' : `Not for this site: ${el.why}`}`)
+    if (el.ok) {
+      // the original's input and the earlier result's files are kept here before the owner looks (Accept needs them)
+      this.followupFetch(this.ledger.request(id))
+      queueMicrotask(() => this.fetchFiles().catch(e => this.log(`files: ${e.message}`)))
+      await this.noticeDecision(id)
+    }
+    return id
+  }
+
+  // An edit of a requester's reply: a pending follow-up gets a new revision (actions on the old one are stale); an
+  // accepted one keeps its approved snapshot and is flagged for review.
+  async replyEdited(channel, m, known) {
+    const files = viewOf(m).files
+    if (known) this.ledger.q('UPDATE messages SET text=?, edited=?, files=? WHERE channel=? AND ts=?').run(m.text ?? '', m.edited?.ts ?? known.edited ?? null, JSON.stringify(files), channel, m.ts)
+    const f = this.ledger.followupByReply(channel, m.ts)
+    if (!f) {
+      const r = this.ledger.requestByRoot(channel, m.thread_ts)
+      if (r && known && known.text !== (m.text ?? '')) return this.considerReply(r, m)
+      return
+    }
+    const body = (m.text ?? '').trim() || '(no text: see the attached files)'
+    const had = this.ledger.inputs(f.id, f.revision).map(x => x.file_id)
+    if (body === f.body && had.length === files.length && files.every(x => had.includes(x.id))) return
+    const revision = f.revision + 1
+    this.ledger.q('INSERT OR IGNORE INTO revisions(request_id, revision, text, at, decl) VALUES(?,?,?,?,?)').run(f.id, revision, body, now(), null)
+    this.ledger.update(f.id, { text: m.text ?? '', body, revision })
+    this.inputsSeen(f.id, revision, { files }, null)
+    const s = this.ledger.self(f.id)
+    if (['candidate', 'changes-requested'].includes(s?.state)) {
+      this.ledger.log(f.id, `the requester edited the reply (revision r${revision}): decide on the new text; an action on r${revision - 1} is refused`)
+      return this.noticeDecision(f.id)
+    }
+    if (['passed', 'taken', 'withdrawn', 'other-site'].includes(s?.state)) return this.ledger.log(f.id, `the requester edited the reply (revision r${revision}); this site's part is ${s.state}`)
+    this.ledger.update(f.id, { changed: JSON.stringify({ what: 'edited', revision, at: now() }) })
+    this.ledger.log(f.id, `the requester edited the reply after this site accepted r${s?.approved_revision}: the accepted text and files stay as approved; review the change (r${revision})`)
+    await this.notify(f.id, `Guild: the follow-up you accepted was edited — review it`)
+  }
+
+  async followupDeleted(f) {
+    const s = this.ledger.self(f.id)
+    if (['candidate', 'changes-requested', 'other-site'].includes(s?.state)) {
+      this.setSelf(f.id, { state: 'withdrawn' })
+      this.ledger.log(f.id, 'the requester deleted the reply: withdrawn, nothing starts')
+      this.closePrompts(f.id, 'withdrawn')
+      return this.unnotice(f.id, 'the follow-up was withdrawn')
+    }
+    if (['passed', 'taken', 'withdrawn'].includes(s?.state)) return
+    this.ledger.update(f.id, { changed: JSON.stringify({ what: 'deleted', at: now() }) })
+    this.ledger.log(f.id, `the requester deleted the reply after this site accepted it (${s?.state}): the accepted work continues; review it`)
+    await this.notify(f.id, `Guild: the follow-up you accepted was deleted by the requester — review it`)
+  }
+
+  // A site's post about a follow-up ("Follow-up accepted by / report from / withdrawn by <site> (reply <ts>)").
+  async followupSeen(r, m, fu) {
+    const pkey = m.user ?? m.bot_id
+    if (r.direction === 'out') {
+      this.ledger.log(r.id, `${fu.site}: follow-up ${fu.kind} (reply ${fu.reply})`)
+      if (fu.kind !== 'report') return
+      this.ledger.part(r.id, pkey, { site: fu.site, state: 'reported' })
+      this.ledger.q('INSERT OR IGNORE INTO reports(request_id, ts, pkey, site, text, links, at, followup) VALUES(?,?,?,?,?,?,?,?)').run(r.id, m.ts, pkey, fu.site, m.text ?? '', JSON.stringify(linksOf(m.text)), now(), fu.reply)
+      this.outState(r.id)
+      return this.noticeOwn(r.id, `Guild: follow-up report from ${fu.site} — acknowledge it`)
+    }
+    if (m.files?.length && !r.guest) this.filesSeen(r, m)
+    const f = this.ledger.followupByReply(r.channel, fu.reply)
+    if (!f) return this.ledger.log(r.id, `${fu.site}: follow-up ${fu.kind} for the reply ${fu.reply} (not opened here)`)
+    this.ledger.log(f.id, `${fu.site}: follow-up ${fu.kind}`)
+    if (fu.site === this.site || !pkey) return
+    this.otherSite(f, m, { kind: fu.kind === 'withdrawn' ? 'declined' : fu.kind, site: fu.site })
+    if (fu.kind === 'accepted' && this.claimOf(f) === 'first') return this.takenBy(f.id, fu.site, m.ts)
+  }
+
+  // A reply in a thread whose root this site does not know: read that thread once (it may be an old request).
+  async unknownThread(channel, m, { quiet = false } = {}) {
+    if (quiet || !this.listens(channel) || (m.user && m.user === this.me.user)) return
+    const t = this.ledger.thread_(channel, m.thread_ts)
+    if (t && (['queued', 'fetching'].includes(t.state) || /"request":null/.test(t.result ?? ''))) return
+    this.ledger.queueThread(channel, m.thread_ts, 'unknown root')
+    queueMicrotask(() => this.fetchThreads().catch(e => this.log(`threads: ${e.message}`)))
+  }
+
+  // ---- reading one thread again: queued, coalesced, paginated, resumable ---------------------------------------
+  async fetchThreads() {
+    for (const t of this.ledger.dueThreads()) await this.fetchThread(t.channel, t.root_ts)
+  }
+  fetchThread(channel, root) {
+    const key = `${channel}:${root}`
+    if (this.fetching.has(key)) return this.fetching.get(key)
+    const p = this.slack.as(`thread:${this.ledger.thread_(channel, root)?.reason ?? '?'}`, () => this._fetchThread(channel, root)).finally(() => this.fetching.delete(key))
+    this.fetching.set(key, p)
+    return p
+  }
+  fetching = new Map()
+  async _fetchThread(channel, root) {
+    const t = this.ledger.thread_(channel, root)
+    if (!t || !['queued', 'fetching'].includes(t.state)) return t
+    this.ledger.updateThread(channel, root, { state: 'fetching' })
+    let cursor = t.cursor, pages = t.pages, seen = JSON.parse(t.result ?? '{}').seen ?? []
+    try {
+      for (;;) {
+        const j = await this.slack.call('conversations.replies', { channel, ts: root, limit: 200, cursor: cursor ?? undefined, include_all_metadata: true })
+        const msgs = (j.messages ?? []).sort((a, b) => tsNum(a.ts) - tsNum(b.ts))
+        seen = [...new Set([...seen, ...msgs.map(m => m.ts)])]
+        cursor = j.response_metadata?.next_cursor || null
+        pages++
+        this.ledger.tx(() => {
+          for (const m of msgs) this.ledger.storeEvent(`thr:${channel}:${m.ts}:${m.edited?.ts ?? ''}:${m.files?.length ?? 0}`, 'thread', { event: { ...m, type: 'message', channel, __thread: true } })
+          if (!cursor) this.ledger.storeEvent(`thrdone:${channel}:${root}:${Date.now()}`, 'thread', { event: { type: 'agguild_thread', channel, root, seen, reason: t.reason } })
+          this.ledger.updateThread(channel, root, { cursor, pages, result: JSON.stringify({ seen }), ...(cursor ? {} : { state: 'done', error: null }) })
+        })
+        if (!cursor) break
+      }
+    } catch (e) {
+      if (['thread_not_found', 'channel_not_found', 'not_in_channel'].includes(e.slack)) this.ledger.updateThread(channel, root, { state: 'done', result: JSON.stringify({ gone: e.slack }), error: e.message })
+      else {
+        const attempts = t.attempts + 1
+        const wait = (e.retryAfter ?? 30 * 2 ** attempts) * 1000
+        this.ledger.updateThread(channel, root, attempts >= 5 ? { state: 'failed', attempts, error: e.message } : { state: 'queued', attempts, error: e.message, next_at: new Date(Date.now() + wait).toISOString() })
+        this.log(`thread ${channel} ${root}: ${e.message}${attempts >= 5 ? ' (given up: on the page)' : ' (retried)'}`)
+      }
+    }
+    await this.drain()
+    return this.ledger.thread_(channel, root)
+  }
+
+  // A message of a thread read again: new ones are applied (without classifying yet), known ones get the files and
+  // metadata they carry and any edit. Applied in Slack order; the classification follows when the read is complete.
+  async threadMessage(channel, m) {
+    const known = this.ledger.message(channel, m.ts)
+    const isRoot = !m.thread_ts || m.thread_ts === m.ts
+    if (!known) {
+      if (isRoot && !this.ledger.requestByRoot(channel, m.ts)) return this.storeMessage(channel, m, { kind: 'root', site: null })
+      return this.message(channel, m, { quiet: true })
+    }
+    const files = JSON.stringify(viewOf(m).files)
+    if (known.files !== files || (m.metadata && !known.meta)) this.ledger.q('UPDATE messages SET files=?, meta=coalesce(?, meta) WHERE channel=? AND ts=?').run(files, m.metadata ? JSON.stringify(m.metadata) : null, channel, m.ts)
+    if (known.deleted) return
+    if ((m.text ?? '') !== known.text) return this.edited(channel, m)
+    if (isRoot) { const r = this.ledger.requestByRoot(channel, m.ts); if (r?.direction === 'in') return this.edited(channel, m) } // a late file on the root
+  }
+
+  // A complete read of one thread: adopt an unknown root, withdraw follow-ups whose reply is gone (only a complete
+  // read can tell), then classify the thread with what is now stored.
+  async threadComplete(ev) {
+    const { channel, root, seen } = ev
+    let r = this.ledger.requestByRoot(channel, root)
+    if (!r) r = await this.adoptRoot(channel, root)
+    const summary = { request: r?.id ?? null, reason: ev.reason, messages: seen.length }
+    if (r) {
+      for (const f of this.ledger.followups(r.id)) if (!seen.includes(f.reply_ts) && !this.ledger.message(channel, f.reply_ts)?.deleted) await this.deleted(channel, f.reply_ts)
+      Object.assign(summary, await this.classifyThread(r, { fetched: true }))
+    }
+    this.ledger.updateThread(channel, root, { result: JSON.stringify(summary) })
+    return summary
+  }
+
+  // The root of a thread read again that this site has no request for: a request of this channel seen late. Taken or
+  // answered by another site already: recorded without a decision (no notice, no prompt); never taken: as any new one.
+  async adoptRoot(channel, root) {
+    const row = this.ledger.message(channel, root)
+    if (!row || row.deleted || row.user === this.me.user) return null
+    const m = { ts: root, user: row.user, bot_id: row.bot_id, text: row.text, files: JSON.parse(row.files ?? '[]') }
+    const g = this.isGuestChannel(channel)
+    const other = this.ledger.thread(channel, root).map(x => ({ x, k: replyKind(x.text) })).find(({ x, k }) => x.user !== row.user && ['accepted', 'report'].includes(k.kind) && k.site)
+    const adopt = other ? { state: g ? 'taken' : 'closed', taken_by: other.k.site } : null
+    if (g) await this.guestRoot(channel, m, false, adopt)
+    else await this.root(channel, m, false, adopt)
+    const r = this.ledger.requestByRoot(channel, root)
+    if (r && adopt) this.ledger.log(r.id, `seen late (thread read again): ${other.k.site} already ${other.k.kind === 'report' ? 'reported' : 'accepted'} it, so there is nothing to decide on the request itself`)
+    return r
+  }
+
+  // ---- recovery of one named thread: preview (read-only), apply (through the queue and the same classifier) -----
+  parseThreadRef({ link, channel, ts }) {
+    if (link) {
+      const u = /\/archives\/([A-Z0-9]+)\/p(\d{10})(\d{6})/.exec(link)
+      if (!u) throw fail(400, 'a Slack message link: https://…/archives/<channel>/p<digits>[?thread_ts=…]')
+      const th = /[?&]thread_ts=(\d+\.\d+)/.exec(link)?.[1]
+      return { channel: u[1], ts: `${u[2]}.${u[3]}`, root: th ?? null }
+    }
+    if (!channel || !/^\d+\.\d+$/.test(ts ?? '')) throw fail(400, 'link, or channel and ts')
+    return { channel, ts, root: null }
+  }
+
+  async recover({ link, channel, ts, apply = false, by }) {
+    const ref = this.parseThreadRef({ link, channel, ts })
+    if (!this.listens(ref.channel)) throw fail(403, `${ref.channel} is neither this site's guild channel nor a guest channel its bot is in`)
+    const read = root => this.slack.as('recover', () => this.slack.all('conversations.replies', { channel: ref.channel, ts: root, include_all_metadata: true }, 'messages'))
+    let msgs
+    try { msgs = await read(ref.root ?? ref.ts) } catch (e) { throw fail(e.slack === 'thread_not_found' ? 404 : 502, `the thread could not be read (${e.message})`) }
+    let rootTs = msgs[0]?.thread_ts ?? msgs[0]?.ts ?? ref.ts
+    if (!ref.root && msgs[0] && msgs[0].ts !== rootTs) msgs = await read(rootTs)
+    const rootMsg = msgs.find(x => x.ts === rootTs)
+    if (!rootMsg) throw fail(404, 'the root of that thread is not readable')
+    let r = this.ledger.requestByRoot(ref.channel, rootTs)
+    const g = this.isGuestChannel(ref.channel)
+    if (!r) {
+      if ((rootMsg.user ?? rootMsg.bot_id) === this.me.user) throw fail(409, "this site's own post: its replies are answered on its own request page")
+      const parsed = rootOf(rootMsg.text ?? '', { myBotUser: g ? null : this.me.user, mySite: this.site })
+      if (g && parsed.to && parsed.to !== this.site) throw fail(409, `that request is addressed to ${parsed.to}`)
+      r = { id: null, direction: 'in', author: rootMsg.user ?? rootMsg.bot_id, mode: g ? 'guest' : parsed.mode, guest: g ? 'guest' : null, to_site: parsed.to, channel: ref.channel, root_ts: rootTs }
+    }
+    const view = msgs.filter(x => x.ts !== rootTs).map(viewOf).sort((a, b) => tsNum(a.ts) - tsNum(b.ts))
+    const c = classify(r, view)
+    const el = r.id ? this.eligibleFor(r) : { ok: true }
+    const replies = c.replies.filter(x => x.followup || !['not the requester'].includes(x.why)).map(x => {
+      const existing = this.ledger.followupByReply(ref.channel, x.ts)
+      return { reply: x.ts, followup: x.followup, why: x.why ?? null, text: short(view.find(v => v.ts === x.ts)?.text, 200), prior: x.prior ? { site: x.prior.site, completed: x.prior.ts, report: x.prior.report_ts, files: x.prior.files.map(f => f.name) } : null,
+        handled: x.handled, existing: existing ? { id: existing.id, state: this.ledger.self(existing.id)?.state } : null,
+        opens: !!(x.followup && !x.handled && !existing && el.ok) }
+    })
+    const preview = { channel: ref.channel, root: rootTs, request: r.id, known: !!r.id, eligible: el, messages: view.length,
+      deliveries: c.deliveries.map(d => ({ site: d.site, report: d.report_ts, completed: d.ts, files: d.files.length, followup: d.followup, acked: d.acked })), replies }
+    if (!apply) return { preview: true, ...preview }
+    this.ledger.queueThread(ref.channel, rootTs, 'recover')
+    if (r.id) this.ledger.log(r.id, `${by ?? 'the owner'} asked to recover this thread: read again from Slack`)
+    await this.fetchThread(ref.channel, rootTs)
+    while (this.busy) await new Promise(ok => setTimeout(ok, 100))
+    await this.drain()
+    const after = this.ledger.requestByRoot(ref.channel, rootTs)
+    return { applied: true, ...preview, request: after?.id ?? null, fetch: this.ledger.thread_(ref.channel, rootTs),
+      followups: after ? this.ledger.followups(after.id).map(f => ({ id: f.id, reply: f.reply_ts, state: this.ledger.self(f.id)?.state, page: this.pageUrl(f.id) })) : [] }
+  }
+
+  // The rollout preview: which locally kept replies may be follow-ups, from this ledger alone (no Slack call), once,
+  // resumable. Nothing is opened from it; each listed thread is recovered explicitly.
+  migrationPreview() {
+    const done = this.ledger.get('fu_migration')
+    if (done) return JSON.parse(done)
+    const list = JSON.parse(this.ledger.get('fu_migration_partial') ?? '[]')
+    const rows = this.ledger.q("SELECT * FROM requests WHERE parent IS NULL AND direction='in' AND id > ? ORDER BY id").all(this.ledger.get('fu_migration_cursor') ?? '')
+    for (const r of rows) {
+      const c = classify(r, this.threadView(r))
+      for (const x of c.replies) {
+        if (!(x.followup || x.why === 'unknown') || this.ledger.followupByReply(r.channel, x.ts)) continue
+        list.push({ request: r.id, channel: r.channel, root: r.root_ts, reply: x.ts, verdict: x.followup ? 'follow-up' : 'needs the thread read again', text: short(this.ledger.message(r.channel, x.ts)?.text, 160), link: this.replyLink(r, x.ts) })
+      }
+      this.ledger.set('fu_migration_cursor', r.id)
+      this.ledger.set('fu_migration_partial', JSON.stringify(list))
+    }
+    const out = { at: now(), requests: rows.length, candidates: list }
+    this.ledger.set('fu_migration', JSON.stringify(out))
+    return out
+  }
+
+  // The input of a follow-up: its reply's attachments (new), the original request's input (its current revision)
+  // and the files of the delivery it follows (prior); each must be kept here before an acceptance.
+  followupInputs(r, revision = r.revision) {
+    const parent = this.ledger.request(r.parent)
+    const prior = JSON.parse(r.prior ?? '{}')
+    const pin = parent ? this.inputs(parent) : { files: [], complete: true, problem: null, decl: null }
+    const files = [
+      ...this.ledger.inputs(r.id, revision).map(f => ({ ...f, origin: 'new', of: r.id })),
+      ...pin.files.map(f => ({ ...f, origin: 'original', of: parent.id })),
+      ...(prior.files ?? []).map(p => ({ ...(this.ledger.file(p.id) ?? { file_id: p.id, name: p.name, size: p.size, state: 'pending' }), origin: 'prior', of: this.ledger.file(p.id)?.request_id ?? parent?.id })),
+    ]
+    const waiting = files.filter(f => f.state !== 'stored')
+    const problem = !pin.complete ? `the original request's input: ${pin.problem}` : waiting.length ? `not kept here yet: ${waiting.map(f => `${f.name} (${f.origin}, ${f.state}${f.error ? `: ${f.error}` : ''})`).join(', ')}` : null
+    return { decl: null, files, complete: !problem, problem }
+  }
+
+  // Register the earlier delivery's files (and the original's, when this site never kept them) to be fetched here.
+  followupFetch(r) {
+    const parent = this.ledger.request(r.parent)
+    for (const p of JSON.parse(r.prior ?? '{}').files ?? []) {
+      this.ledger.q('INSERT OR IGNORE INTO files(file_id, request_id, pkey, msg_ts, name, title, mimetype, size, state, at, updated) VALUES(?,?,?,?,?,?,?,?,?,?,?)')
+        .run(p.id, parent.id, 'prior', null, p.name ?? p.id, null, null, p.size ?? null, 'pending', now(), '1970-01-01T00:00:00Z')
+      this.ledger.q("UPDATE files SET state='pending', updated='1970-01-01T00:00:00Z' WHERE file_id=? AND state='failed'").run(p.id)
+    }
+    for (const f of this.ledger.inputs(parent.id, parent.revision)) if (f.state === 'failed') this.ledger.q("UPDATE files SET state='pending', updated='1970-01-01T00:00:00Z' WHERE file_id=?").run(f.file_id)
   }
 
   // Another site's post in a thread: its participant row (by the identity that posted it).
@@ -382,8 +803,9 @@ export class Engine {
 
   // Which report an acknowledgement or a change request in plain words is about: the named site's latest, or the
   // only one not yet acknowledged; null when it could be several (the page associates it).
+  // A follow-up's report belongs to the follow-up (guild-reopen p1): the thread's Received or changes may be about it.
   reportFor(r, site) {
-    const reps = this.ledger.reports(r.id)
+    const reps = [r.id, ...(r.parent ? [] : this.ledger.followups(r.id).map(f => f.id))].flatMap(id => this.ledger.reports(id)).sort((a, b) => tsNum(a.ts) - tsNum(b.ts))
     if (site) return reps.filter(x => x.site === site || (x.pkey === SELF && site === this.site)).at(-1) ?? null
     const open = reps.filter(x => !x.ack_ref)
     return open.length === 1 ? open[0] : null
@@ -414,18 +836,19 @@ export class Engine {
     if ((k.kind === 'received' || k.kind === 'changes') && byRequester) {
       const rep = this.reportFor(r, k.site)
       if (!rep) { this.ledger.log(r.id, `${who}: “${short(m.text)}” — which report it is about is not clear; associate it on the page`); return }
+      const rid = rep.request_id, rs = this.ledger.self(rid)
       if (k.kind === 'received') {
-        if (!rep.ack_ref) this.ledger.updateReport(r.id, rep.ts, { ack_ref: m.ts, ack_by: who, ack_at: now(), ack_via: 'thread' })
-        if (rep.pkey === SELF && ['reported', 'changes-requested'].includes(s?.state)) return this.receivedBy(r.id, who)
-        return this.ledger.log(r.id, `${who} acknowledged the report from ${rep.site}`)
+        if (!rep.ack_ref) this.ledger.updateReport(rid, rep.ts, { ack_ref: m.ts, ack_by: who, ack_at: now(), ack_via: 'thread' })
+        if (rep.pkey === SELF && ['reported', 'changes-requested'].includes(rs?.state)) return this.receivedBy(rid, who)
+        return this.ledger.log(rid, `${who} acknowledged the report from ${rep.site}`)
       }
-      this.ledger.updateReport(r.id, rep.ts, { changes_ref: m.ts })
+      this.ledger.updateReport(rid, rep.ts, { changes_ref: m.ts })
       if (rep.pkey === SELF) {
-        this.setSelf(r.id, { state: 'changes-requested' })
-        this.ledger.log(r.id, `${who} asked for changes: “${short(m.text)}”. The next scope is for the parties to agree; nothing starts by itself`)
-        return this.noticeDecision(r.id, `Guild: changes requested on ${short(r.body, 50)}`)
+        this.setSelf(rid, { state: 'changes-requested' })
+        this.ledger.log(rid, `${who} asked for changes: “${short(m.text)}”. The next scope is for the parties to agree; nothing starts by itself`)
+        return this.noticeDecision(rid, `Guild: changes requested on ${short(this.ledger.request(rid).body, 50)}`)
       }
-      return this.ledger.log(r.id, `${who} asked ${rep.site} for changes`)
+      return this.ledger.log(rid, `${who} asked ${rep.site} for changes`)
     }
     this.ledger.log(r.id, `reply by ${who}${k.kind !== 'comment' ? ` (${k.kind}${k.site ? ` ${k.site}` : ''})` : ''}: “${short(m.text)}”`)
   }
@@ -476,7 +899,7 @@ export class Engine {
     if (byOwner && (k.kind === 'received' || k.kind === 'changes')) {
       const rep = this.reportFor(r, k.site)
       if (!rep) { this.ledger.log(r.id, `${who}: “${short(m.text)}” — which report it is about is not clear; associate it on the page`); return }
-      this.ledger.updateReport(r.id, rep.ts, k.kind === 'received' ? { ack_ref: m.ts, ack_by: who, ack_at: now(), ack_via: 'thread' } : { changes_ref: m.ts })
+      this.ledger.updateReport(rep.request_id, rep.ts, k.kind === 'received' ? { ack_ref: m.ts, ack_by: who, ack_at: now(), ack_via: 'thread' } : { changes_ref: m.ts })
       this.outState(r.id)
       this.ledger.log(r.id, `${who} ${k.kind === 'received' ? 'acknowledged' : 'asked for changes on'} the report from ${rep.site} in the thread`)
       // ensure_notification p3: the thread's answer ends the notice as the page's does
@@ -526,19 +949,28 @@ export class Engine {
     if (!['candidate', 'changes-requested'].includes(s?.state)) throw fail(409, `this site's part is ${s?.state}; nothing to accept`)
     const conv = conversation ? await this.decisionIn(r, rev, conversation, by) : null
     if (rev !== r.revision) throw fail(409, `the request changed since it was shown (revision ${r.revision}, the decision named ${revision}); decide again on the current revision`)
-    if (r.mode === 'guest' && r.taken_by) throw fail(409, `${r.taken_by} already accepted this guest request; nothing to accept`)
-    if (r.recruit === 'closed' && !['addressed', 'guest'].includes(r.mode)) throw fail(409, 'the requester closed recruitment; this request takes no more sites')
+    if (r.parent && this.config.get().followupClaims === false) throw fail(409, 'taking follow-ups is paused on this site (config followupClaims: false); the decision is kept')
+    if ((r.mode === 'guest' || r.parent) && r.taken_by) throw fail(409, `${r.taken_by} already accepted this ${r.parent ? 'follow-up' : 'guest request'}; nothing to accept`)
+    if (r.recruit === 'closed' && !['addressed', 'guest'].includes(r.mode) && !r.parent) throw fail(409, 'the requester closed recruitment; this request takes no more sites')
     if (!conv && !this.intake) throw fail(409, 'no intake workflow is set (Settings)')
     // What is approved is what Slack holds now: read the root again (sender, addressee, text, attached files) and
     // require the displayed revision's input to be whole. A change makes a new revision, which needs its own decision.
     let fresh
-    try { fresh = await this.refreshRoot(r) } catch (e) { throw fail(502, `the post could not be read again from Slack (${e.message}); nothing was accepted`) }
+    if (r.parent) {
+      // A follow-up: the root, the delivery, the reply, eligibility and files are read again; any change refuses.
+      let v
+      try { v = await this.refreshFollowup(r) } catch (e) { throw fail(502, `the thread could not be read again from Slack (${e.message}); nothing was accepted`) }
+      if (!v.ok) throw fail(409, `${v.why}; nothing was accepted`)
+      fresh = v.message
+      this.followupFetch(this.ledger.request(id))
+      await this.fetchFiles()
+    } else try { fresh = await this.refreshRoot(r) } catch (e) { throw fail(502, `the post could not be read again from Slack (${e.message}); nothing was accepted`) }
     r = this.ledger.request(id); s = this.ledger.self(id)
     if (!fresh || (fresh.user ?? fresh.bot_id) !== r.author || !['candidate', 'changes-requested'].includes(s?.state)) throw fail(409, `the post is no longer there as it was shown (this site's part is ${s?.state}); nothing was accepted`)
     if (rev !== r.revision) throw fail(409, `the request changed since it was shown (now revision ${r.revision}: its text or its attached files); decide again on the current revision`)
     const input = this.inputs(r)
     if (!input.complete) throw fail(409, `the input of revision r${r.revision} is not complete — ${input.problem}. Nothing was accepted; retry the input on the page`)
-    const approvedInputs = input.files.map(f => ({ file_id: f.file_id, name: f.name, size: f.size, sha256: f.sha256, url: this.fileUrl(id, f.file_id) }))
+    const approvedInputs = input.files.map(f => ({ file_id: f.file_id, name: f.name, size: f.size, sha256: f.sha256, url: this.fileUrl(id, f.file_id), ...(f.origin ? { origin: f.origin } : {}) }))
     const n = this.ledger.approvals(id).filter(a => a.kind === 'request').length + 1
     this.ledger.q('INSERT OR IGNORE INTO approvals(request_id, kind, subject, decision, by, via, comment, at) VALUES(?,?,?,?,?,?,?,?)').run(id, 'request', `r${rev}${n > 1 ? `#${n}` : ''}`, 'accepted', by, via ?? 'page', comment ?? null, now())
     if (approvedInputs.length) this.ledger.log(id, `input approved with revision ${r.revision}: ${approvedInputs.map(f => `${f.name} (${f.size} bytes, sha256 ${f.sha256.slice(0, 12)}…)`).join(', ')}`)
@@ -547,10 +979,10 @@ export class Engine {
     if (conv) conv.id = `${conv.room}#${conv.message}:r${r.revision}${n > 1 ? `:a${n}` : ''}`
     const fields = { approved_revision: r.revision, approved_text: r.body, approved_inputs: approvedInputs.length ? JSON.stringify(approvedInputs) : null, approved_by: by, approved_at: now(), approval_comment: comment || null, approval_via: conv ? `conversation:${conv.room}#${conv.message}` : via ?? 'page', intake: conv ? null : this.intake, route: conv ? 'conversation' : null, route_why: conv ? `decided in conversation ${conv.room} (#${conv.message}); the work is commissioned there by ${conv.conductor}` : null, children: null, receipt: null, run_ref: null, run_status: null, run_state: null, submit_error: null,
       conversation: conv ? JSON.stringify(conv) : null,
-      submission_key: `slack:${r.team}:${r.channel}:${r.root_ts}${n > 1 ? `:a${n}` : ''}` }
+      submission_key: `slack:${r.team}:${r.channel}:${r.root_ts}${r.reply_ts ? `:${r.reply_ts}` : ''}${n > 1 ? `:a${n}` : ''}` }
     this.ledger.log(id, `${by} accepted revision ${r.revision}${conv ? ` in conversation ${conv.room} (#${conv.message}; carried out by ${conv.conductor}): no intake run; the conversation commissions the work` : via && via !== 'page' ? ' in Slack' : ''}${comment ? ` with the comment “${short(comment, 80)}”` : ''}`)
     this.closePrompts(id, 'accepted', 'accept')
-    if (r.mode === 'select' && s.state === 'candidate') {
+    if (r.mode === 'select' && s.state === 'candidate' && !r.parent) {
       this.setSelf(id, { ...fields, state: 'offered' })
       await this.send(`${id}:offer:${r.revision}`, id, 'offer', r.root_ts, fmt.offer(this.site, conv ? 'the work is agreed with our owner in a conversation at this site' : this.scopeText()))
       await this.unnotice(id, 'accepted; offer posted')
@@ -653,7 +1085,7 @@ export class Engine {
     const r = this.ledger.request(id)
     const key = `${id}:accepted${this.ledger.self(id).submission_key?.match(/:a\d+$/)?.[0] ?? ''}`
     this.ledger.part(id, SELF, { accept_key: key })
-    const p = await this.send(key, id, 'accepted', r.root_ts, fmt.accepted(this.site, comment))
+    const p = await this.send(key, id, 'accepted', r.root_ts, r.parent ? fmt.followupAccepted(this.site, r.reply_ts, comment) : fmt.accepted(this.site, comment))
     if (p.state === 'sent') return this.confirmStart(id)
     this.ledger.log(id, 'the acceptance is not yet confirmed in Slack: nothing is submitted until it is')
   }
@@ -674,6 +1106,28 @@ export class Engine {
     if (s?.state !== 'accepting') return
     const p = s.accept_key && this.ledger.post(s.accept_key)
     if (p?.state !== 'sent' || !p.ts) return
+    // A follow-up: only the acceptances naming this reply count, in Slack order; earlier rounds' winners do not.
+    if (r.parent) {
+      let first = null
+      if (this.claimOf(r) === 'first') {
+        try {
+          const msgs = await this.slack.all('conversations.replies', { channel: r.channel, ts: r.root_ts, include_all_metadata: true }, 'messages')
+          for (const m of msgs) {
+            if (m.ts === r.root_ts || (m.user ?? m.bot_id) === r.author) continue
+            const fu = followupKind(m.text, m.metadata)
+            if (fu?.kind === 'accepted' && fu.reply === r.reply_ts && (!first || tsNum(m.ts) < tsNum(first.ts))) first = { ts: m.ts, site: fu.site }
+          }
+        } catch (e) { this.log(`checking ${id} for an earlier acceptance: ${e.message}`); return } // wait: retried by follow()
+      }
+      if (first && first.site !== this.site && tsNum(first.ts) < tsNum(p.ts)) {
+        this.ledger.update(id, { taken_by: first.site })
+        this.setSelf(id, { state: 'taken', accept_ts: p.ts })
+        this.ledger.log(id, `${first.site} accepted this follow-up before our acceptance reached the thread: nothing is submitted`)
+        await this.send(`${id}:taken`, id, 'declined', r.root_ts, fmt.followupTaken(this.site, r.reply_ts, first.site))
+        return
+      }
+      return this.started(id, p.ts)
+    }
     // Thread order decides a race with the requester's close: read the thread now, not only what was seen.
     if (r.mode === 'guest') {
       let first = null
@@ -756,7 +1210,9 @@ export class Engine {
     const s = this.ledger.self(id)
     if (s.receipt && s.state === 'running') return
     if (s.conversation) return // a conversation's acceptance is never submitted to the intake, on any retry
-    const text = submissionText(r, s, { mySite: this.site })
+    const text = r.parent
+      ? followupSubmissionText(r, s, { mySite: this.site, parent: this.ledger.request(r.parent), prior: JSON.parse(r.prior ?? '{}') })
+      : submissionText(r, s, { mySite: this.site })
     try {
       const { submission: x } = await this.core.submit({ workflow: s.intake, key: s.submission_key, text, about: `guild request ${r.permalink ?? r.id}` })
       this.setSelf(id, { receipt: x.receipt, run_ref: `${x.workspace}/${x.workflow}/${x.run}`, run_uid: x.uid, submit_error: null, state: 'running' })
@@ -817,8 +1273,12 @@ export class Engine {
     const ls = links.filter(l => /^https?:\/\//.test(l.url ?? ''))
     this.setSelf(id, { state: 'reporting' })
     this.ledger.log(id, `${by ?? c.conductor} reports the conversation's result${out.length ? ` with ${out.length} file(s) from ${[...new Set(out.map(f => f.src.run))].join(', ')}` : ''}`)
-    const p = await this.send(key, id, 'report', r.root_ts, fmt.report(this.site, 'done.', body, out, ls, !!r.guest), { files: out })
+    const p = await this.send(key, id, 'report', r.root_ts, this.reportText(r, 'done.', body, out, ls), { files: out })
     return { post: { key, state: p.state, ts: p.ts ?? null }, state: this.ledger.self(id).state }
+  }
+
+  reportText(r, outcome, body, files, links) {
+    return r.parent ? fmt.followupReport(this.site, r.reply_ts, outcome, body, files, links, !!r.guest) : fmt.report(this.site, outcome, body, files, links, !!r.guest)
   }
 
   async receivedBy(id, who) {
@@ -836,6 +1296,17 @@ export class Engine {
     if (m === 'addressed' && !dest) throw fail(400, 'name the site to address')
     const key = `out:${Date.now().toString(36)}:${Math.random().toString(36).slice(2, 8)}`
     return this.send(key, null, 'request', null, fmt.request(this.site, m, dest, text.trim()), { by, body: text.trim(), to: dest, mode: m })
+  }
+
+  // This site, as the requester, writes to the sites after a delivery (guild-reopen p1): a plain post in the thread whose
+  // metadata says `followup`, which each site reads as a possible follow-up under the original addressing.
+  async postFollowup(id, { text, by }) {
+    const r = this.ledger.request(id)
+    if (!r || r.direction !== 'out') throw fail(404, 'no such outgoing request')
+    if (!text?.trim()) throw fail(400, 'the follow-up has no text')
+    const p = await this.send(`${id}:followup:${Date.now().toString(36)}`, id, 'followup', r.root_ts, text.trim())
+    this.ledger.log(id, `${by} posted a follow-up: “${short(text, 100)}”`)
+    return { key: p.key, state: p.state, ts: p.ts ?? null }
   }
 
   async select(id, { site, pkey, by }) {
@@ -1005,7 +1476,7 @@ export class Engine {
     const owner = this.owner()
     const r = this.ledger.request(id)
     const s = this.ledger.self(id)
-    if (r.guest) return // decisions about a guest request are asked on this site's page and notices only
+    if (r.guest || r.parent) return // a guest request or a follow-up is decided on this site's page, notices and WFE only
     if (!owner || !this.me.name || !['candidate', 'changes-requested'].includes(s?.state)) { if (why) await this.send(`stale:${id}:${Date.now()}`, id, 'command-reply', r.root_ts, why); return }
     const key = `r${r.revision}`
     let p = this.ledger.prompts(id).find(x => x.kind === 'accept' && x.source_key === key)
@@ -1073,7 +1544,7 @@ export class Engine {
     for (const r of this.ledger.openRequests()) {
       if (r.direction !== 'in') continue
       const s = this.ledger.self(r.id)
-      if (!r.guest && s?.state === 'candidate' && !this.ledger.openPrompts(r.id, 'accept').length) await this.promptAccept(r.id)
+      if (!r.guest && !r.parent && s?.state === 'candidate' && !this.ledger.openPrompts(r.id, 'accept').length) await this.promptAccept(r.id)
     }
   }
 
@@ -1103,6 +1574,8 @@ export class Engine {
     this.ledger.q("UPDATE posts SET attempts=attempts+1, state='uncertain', updated=? WHERE key=?").run(now(), key)
     try {
       const names = p.kind === 'report' ? { files: this.ledger.postFiles(key).map(f => f.name) } : {}
+      const fr = p.request_id ? this.ledger.request(p.request_id) : null
+      if (fr?.reply_ts) names.followup = fr.reply_ts
       const j = await this.slack.call('chat.postMessage', { channel: p.channel, thread_ts: p.thread_ts ?? undefined, text: p.text, unfurl_links: false, unfurl_media: false, metadata: { event_type: 'agguild_post', event_payload: { key, kind: p.kind, site: this.site, ...names } } })
       return await this.delivered(key, j.ts)
     } catch (e) {
@@ -1139,7 +1612,7 @@ export class Engine {
     if (p.kind === 'report' && p.request_id) {
       const s = this.ledger.self(p.request_id)
       const fl = files.map(f => ({ name: f.name }))
-      this.ledger.q('INSERT OR IGNORE INTO reports(request_id, ts, pkey, site, text, files, at) VALUES(?,?,?,?,?,?,?)').run(p.request_id, ts, SELF, this.site, p.text, JSON.stringify(fl), now())
+      this.ledger.q('INSERT OR IGNORE INTO reports(request_id, ts, pkey, site, text, files, at, followup) VALUES(?,?,?,?,?,?,?,?)').run(p.request_id, ts, SELF, this.site, p.text, JSON.stringify(fl), now(), this.ledger.request(p.request_id)?.reply_ts ?? null)
       if (s?.state === 'reporting') this.setSelf(p.request_id, { state: 'reported' })
       this.ledger.log(p.request_id, `report delivered to the thread${files.length ? `; ${files.length} file(s) to attach` : ''}`)
     }
@@ -1188,7 +1661,8 @@ export class Engine {
     const ready = this.ledger.postFiles(key).filter(f => f.state === 'uploaded')
     if (ready.length) {
       try {
-        await this.slack.complete(ready.map(f => ({ id: f.file_id, title: f.name })), p.channel, p.thread_ts ?? p.ts, `Files from ${this.site} for the report above.`)
+        const fr = p.request_id ? this.ledger.request(p.request_id) : null
+        await this.slack.complete(ready.map(f => ({ id: f.file_id, title: f.name })), p.channel, p.thread_ts ?? p.ts, fr?.reply_ts ? `Files from ${this.site} for the follow-up report above (reply ${fr.reply_ts}).` : `Files from ${this.site} for the report above.`)
         for (const f of ready) this.ledger.q("UPDATE post_files SET state='shared', updated=? WHERE post_key=? AND idx=?").run(now(), key, f.idx)
       } catch (e) {
         // A completed upload that was not confirmed: Slack says so on a repeat; anything else is retried.
@@ -1279,17 +1753,28 @@ export class Engine {
     for (const channel of [this.channel, ...this.guestChannels.keys()].filter(Boolean)) {
       const last = this.ledger.get(`seen:${channel}`) ?? String(Date.now() / 1000 - 7 * 86400)
       let roots
-      try { roots = await this.slack.all('conversations.history', { channel, oldest: last, include_all_metadata: true }, 'messages') }
+      try { roots = await this.slack.as('reconcile:history', () => this.slack.all('conversations.history', { channel, oldest: last, include_all_metadata: true }, 'messages')) }
       catch (e) { this.log(`history of ${channel}: ${e.message}`); continue }
       for (const m of roots.reverse()) this.ledger.storeEvent(`msg:${channel}:${m.ts}:${m.edited?.ts ?? ''}`, 'reconcile', { event: { ...m, type: 'message', channel, ...(m.edited && this.ledger.message(channel, m.ts) ? { subtype: 'message_changed', message: m } : {}) } })
       this.ledger.set(`seen:${channel}`, roots.reduce((a, m) => (Number(m.ts) > Number(a) ? m.ts : a), last))
     }
+    // Active work only, one read per thread: a follow-up waiting for the owner needs no Slack read (accept reads
+    // again), and completed threads are never read here, whatever their number (guild-reopen p1).
+    const roots = new Map()
     for (const r of this.ledger.openRequests()) {
-      const known = this.ledger.thread(r.channel, r.root_ts).at(-1)?.ts ?? r.root_ts
-      const replies = await this.slack.all('conversations.replies', { channel: r.channel, ts: r.root_ts, oldest: known, include_all_metadata: true }, 'messages').catch(e => { this.log(`replies of ${r.id}: ${e.message}`); return [] })
-      for (const m of replies) if (m.ts !== r.root_ts) this.ledger.storeEvent(`msg:${r.channel}:${m.ts}:`, 'reconcile', { event: { ...m, type: 'message', channel: r.channel } })
+      if (r.parent && ['candidate', 'changes-requested', 'other-site'].includes(this.ledger.self(r.id)?.state)) continue
+      const key = `${r.channel} ${r.root_ts}`
+      if (!roots.has(key)) roots.set(key, r)
     }
+    await this.slack.as('reconcile:active', async () => {
+      for (const r of roots.values()) {
+        const known = this.ledger.thread(r.channel, r.root_ts).at(-1)?.ts ?? r.root_ts
+        const replies = await this.slack.all('conversations.replies', { channel: r.channel, ts: r.root_ts, oldest: known, include_all_metadata: true }, 'messages').catch(e => { this.log(`replies of ${r.id}: ${e.message}`); return [] })
+        for (const m of replies) if (m.ts !== r.root_ts) this.ledger.storeEvent(`msg:${r.channel}:${m.ts}:`, 'reconcile', { event: { ...m, type: 'message', channel: r.channel } })
+      }
+    })
     await this.drain()
+    await this.fetchThreads() // only threads already queued for follow-up recovery
   }
 
   // ---- following runs -------------------------------------------------------------------------------
@@ -1373,14 +1858,17 @@ export class Engine {
     this.setSelf(id, { state: 'reporting' })
     this.ledger.log(id, `run ${rec.execution?.state}: posting the report${files.length ? ` with ${files.length} file(s)` : ''}`)
     const key = `${id}:report${s.submission_key?.match(/:a\d+$/)?.[0] ?? ''}`
-    await this.send(key, id, 'report', r.root_ts, fmt.report(this.site, outcome, body, files, links, !!r.guest), { files })
+    await this.send(key, id, 'report', r.root_ts, this.reportText(r, outcome, body, files, links), { files })
   }
 
   // ---- notices (signaller → aghangout's お知らせ) -----------------------------------------------------
   pageUrl(id) { return new URL(`request/${encodeURIComponent(id)}`, this.config.get().publicUrl ?? 'http://localhost/').toString() }
   async noticeDecision(id, title) {
     const r = this.ledger.request(id)
-    await this.notify(id, title ?? `Guild request from ${r.author_name ?? r.author}: ${short(r.body, 60)} — accept or pass?`)
+    const parent = r.parent ? this.ledger.request(r.parent) : null
+    await this.notify(id, title ?? (parent
+      ? `Guild follow-up from ${r.author_name ?? r.author}: “${short(r.body, 60)}” (on “${short(parent.body, 30)}”, delivered${JSON.parse(r.prior ?? '{}').site ? ` by ${JSON.parse(r.prior).site}` : ''}) — accept or pass?`
+      : `Guild request from ${r.author_name ?? r.author}: ${short(r.body, 60)} — accept or pass?`))
   }
   noticeOwn(id, title) { return this.notify(id, title) }
   async notify(id, title) {
@@ -1415,7 +1903,11 @@ export class Engine {
   async reconcileNotices({ apply = false } = {}) {
     const held = new Map((await this.core.notices()).filter(n => n.id.startsWith('agguild:')).map(n => [n.id, n]))
     const diffs = []
-    for (const r of this.ledger.requests()) {
+    // The requests that may need the owner or still have a notice up, and those whose notice signaller still holds:
+    // never the whole completed history (guild-reopen p1).
+    const set = new Map(this.ledger.attention().map(r => [r.id, r]))
+    for (const n of held.values()) { const r = !n.withdrawn && (this.ledger.requestByNotice(n.id) ?? this.ledger.request(n.id.slice('agguild:'.length).replaceAll('-', ':'))); if (r && !set.has(r.id)) set.set(r.id, r) }
+    for (const r of set.values()) {
       const nid = noticeIdOf(r.id), n = held.get(nid)
       held.delete(nid)
       const want = noticeWanted(this.ledger, r), active = !!n && !n.withdrawn

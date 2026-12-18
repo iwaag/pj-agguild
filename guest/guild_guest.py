@@ -5,7 +5,7 @@
                                                      [--ref <ref> [--file-id <F…>]]
     python3 guild_guest.py <GUIDE-GUILD.md> history  [--limit <n>] [--cursor <cursor>]
     python3 guild_guest.py <GUIDE-GUILD.md> thread   <reference>
-    python3 guild_guest.py <GUIDE-GUILD.md> download <reference> [--dir <folder>]
+    python3 guild_guest.py <GUIDE-GUILD.md> download <reference> [--round <your reply's timestamp>] [--dir <folder>]
 
 <GUIDE-GUILD.md> is the private file the site's administrator gave you. Everything is read from it; nothing is
 stored anywhere else, and its token is never printed. Output is one JSON object; "ok": false carries "error".
@@ -354,17 +354,51 @@ def op_history(cfg, args):
 
 
 # ---- thread and download -------------------------------------------------------------------------------
+# A request may have several rounds (guild-reopen p1): the original, and one per reply of yours that a site took up
+# after a delivery ("Follow-up accepted by <site> (reply <ts>)", "Follow-up report from <site> (reply <ts>): …").
+# Each round has its own report and files; files belong to the latest report of the same site before them.
+FU = re.compile(r"^[\s*_>]*follow-up\s+(accepted\s+by|report\s+from|withdrawn\s+by)\s+@?([A-Za-z0-9._-]+)\s*\(reply\s+(\d+\.\d+)\)", re.I)
+
+
 def kind_of(m):
+    """(kind, payload, round): round is None for the original request, else the reply's timestamp."""
     meta = m.get("metadata") or {}
-    if meta.get("event_type") == "agguild_post":
-        payload = meta.get("event_payload") or {}
-        return payload.get("kind") or "message", payload
+    payload = (meta.get("event_payload") or {}) if meta.get("event_type") == "agguild_post" else {}
     first = (m.get("text") or "").split("\n")[0]
-    for kind, rx in (("accepted", r"accepted\s+by\s+\S+"), ("report", r"report\s+from\s+\S+"), ("files", r"files\s+from\s+\S+\s+for\s+the\s+report"),
+    fu = FU.match(first)
+    if fu:
+        verb = fu.group(1).split()[0].lower()
+        return {"accepted": "accepted", "report": "report", "withdrawn": "declined"}[verb], payload, payload.get("followup") or fu.group(3)
+    if payload.get("kind"):
+        return payload["kind"], payload, payload.get("followup")
+    for kind, rx in (("accepted", r"accepted\s+by\s+\S+"), ("report", r"report\s+from\s+\S+"), ("files", r"files\s+from\s+\S+\s+for\s+the\s+(?:follow-up\s+)?report"),
                      ("declined", r"(declined|withdrawn)\s+by\s+\S+")):
         if re.match(r"^[\s*_>]*" + rx, first, re.I):
-            return kind, {}
-    return "message", {}
+            return kind, {}, None
+    return "message", {}, None
+
+
+def expected_of(report):
+    names = report["_payload"].get("files")
+    if isinstance(names, list):
+        return names
+    line = re.search(r"^Files \((?:(\d+), )?attached below in this thread\): (.*)$", report.get("text") or "", re.M)
+    return ([n.strip() for n in line.group(2).split(", ")] if not line.group(1) else [None] * int(line.group(1))) if line else []
+
+
+def round_state(r):
+    report, accepted = r["report"], r["accepted"]
+    pending = max(0, len(r["expected"]) - len(r["result_files"])) if report else 0
+    r["pending"] = pending
+    if report and re.search(r"(?:report\s+from\s+\S+(?:\s+\(reply\s+[\d.]+\))?:?\s+ended without a result|the run ended)", (report.get("text") or "").split("\n")[0], re.I):
+        return "ended-without-result", "the site reported that the work ended without a result"
+    if report and pending:
+        return "report-files-pending", f"the report is posted; {pending} of its {len(r['expected'])} file(s) are still being uploaded — read the thread again shortly"
+    if report:
+        return "delivered", "the report is posted" + (f" with its {len(r['result_files'])} file(s): `download <reference>{'' if r['reply'] is None else ' --round ' + r['reply']}` saves them" if r["result_files"] else "; it has no files")
+    if accepted:
+        return "accepted", "a site accepted it and is working on it; the report will follow in this thread"
+    return "posted", "posted; no site has taken it yet" if r["reply"] is None else "your reply is posted; a site's owner decides whether to take it up"
 
 
 def read_thread(cfg, reference):
@@ -379,72 +413,94 @@ def read_thread(cfg, reference):
     parent, replies = msgs[0], msgs[1:]
     root = parse_root(parent.get("text")) or {"ref": None, "input": None, "body": parent.get("text") or ""}
     input_ids = {f["id"] for f in files_of(parent)}
-    report, accepted, site_user = None, None, None
+    rounds = {None: {"reply": None, "text": root["body"], "accepted": None, "report": None, "site_user": None, "result_files": [], "expected": []}}
+    last = {}  # a site's user → the round of its latest report
     for m in replies:
-        m["_kind"], m["_payload"] = kind_of(m)
+        m["_kind"], m["_payload"], rnd = kind_of(m)
         if m.get("user") == cfg["me"]:
             m["_kind"] = "message"   # this guest's own words are conversation, whatever they say
             continue
-        # Several sites may see the request; the first acceptance takes it, and only that site reports.
-        if m["_kind"] == "accepted" and not accepted:
-            accepted, site_user = m, site_user or m.get("user")
-        elif m["_kind"] == "report" and (not site_user or m.get("user") == site_user):
-            report, site_user = m, m.get("user")
-    result_files = []
-    if site_user:
-        for m in replies:
-            if m.get("user") != site_user:
-                continue
-            for f in files_of(m):
-                if f["id"] not in input_ids and f.get("user") != cfg["me"] and all(f["id"] != g["id"] for g in result_files):
-                    result_files.append(f)
-    expected = None
-    if report:
-        names = report["_payload"].get("files")
-        if isinstance(names, list):
-            expected = names
-        else:
-            line = re.search(r"^Files \((?:(\d+), )?attached below in this thread\): (.*)$", report.get("text") or "", re.M)
-            expected = ([n.strip() for n in line.group(2).split(", ")] if not line.group(1) else [None] * int(line.group(1))) if line else []
-    pending = max(0, len(expected) - len(result_files)) if expected is not None else 0
-    if report and re.match(r"^report\s+from\s+\S+\s+ended without a result|^report\s+from\s+\S+\s+the run ended", (report.get("text") or "").split("\n")[0], re.I):
-        state, status = "ended-without-result", "the site reported that the work ended without a result"
-    elif report and pending:
-        state, status = "report-files-pending", f"the report is posted; {pending} of its {len(expected)} file(s) are still being uploaded — read the thread again shortly"
-    elif report:
-        state, status = "delivered", "the report is posted" + (f" with its {len(result_files)} file(s): `download <reference>` saves them" if result_files else "; it has no files")
-    elif accepted:
-        state, status = "accepted", "a site accepted the request and is working on it; the report will follow in this thread"
-    else:
-        state, status = "posted", "posted; no site has taken it yet"
-    taker = re.match(r"^[\s*_>]*accepted\s+by\s+@?([A-Za-z0-9._-]+)", (accepted or {}).get("text") or "", re.I)
-    return {"parent": parent, "root": root, "site": taker.group(1) if taker else None, "replies": replies, "report": report, "site_user": site_user, "result_files": result_files,
-            "expected": expected, "pending": pending, "state": state, "status": status}
+        if m["_kind"] in ("accepted", "report") and rnd is not None and rnd not in rounds:
+            mine = next((x for x in replies if x["ts"] == rnd and x.get("user") == cfg["me"]), None)
+            rounds[rnd] = {"reply": rnd, "text": (mine or {}).get("text") or "", "accepted": None, "report": None, "site_user": None, "result_files": [], "expected": []}
+        r = rounds.get(rnd)
+        if r is None:
+            continue
+        # The first acceptance of a round takes it, and only that site reports it.
+        if m["_kind"] == "accepted" and not r["accepted"]:
+            r["accepted"], r["site_user"] = m, r["site_user"] or m.get("user")
+        elif m["_kind"] == "report" and (not r["site_user"] or m.get("user") == r["site_user"]):
+            r["report"], r["site_user"] = m, m.get("user")
+            r["expected"] = expected_of(m)
+            last[m.get("user")] = rnd
+    for m in replies:
+        u = m.get("user")
+        if u == cfg["me"] or u not in last:
+            continue
+        rnd = None
+        for x in replies:  # the latest report of this site at or before the message
+            if float(x["ts"]) > float(m["ts"]):
+                break
+            if x.get("user") == u and x.get("_kind") == "report":
+                rnd = kind_of(x)[2]
+        r = rounds.get(rnd)
+        if not r or r["site_user"] != u:
+            continue
+        for f in files_of(m):
+            if f["id"] not in input_ids and f.get("user") != cfg["me"] and all(f["id"] != g["id"] for rr in rounds.values() for g in rr["result_files"]):
+                r["result_files"].append(f)
+    for r in rounds.values():
+        r["state"], r["status"] = round_state(r)
+        taker = re.match(r"^[\s*_>]*(?:follow-up\s+)?accepted\s+by\s+@?([A-Za-z0-9._-]+)", (r["accepted"] or {}).get("text") or "", re.I)
+        r["site"] = taker.group(1) if taker else None
+    o = rounds[None]
+    return {"parent": parent, "root": root, "site": o["site"], "replies": replies, "report": o["report"], "site_user": o["site_user"], "result_files": o["result_files"],
+            "expected": o["expected"], "pending": o["pending"], "state": o["state"], "status": o["status"], "rounds": rounds}
+
+
+def round_json(r):
+    out = {"round": "original" if r["reply"] is None else r["reply"], "state": r["state"], "status": r["status"], "site": r["site"]}
+    if r["reply"] is not None:
+        out["your_reply"] = {"date": iso(r["reply"]), "text": r["text"]}
+    if r["report"]:
+        out["report"] = {"date": iso(r["report"]["ts"]), "text": r["report"].get("text") or "", "files": [file_brief(f) for f in r["result_files"]],
+                         "files_expected": len(r["expected"] or []), "files_pending": r["pending"]}
+    return out
 
 
 def op_thread(cfg, args):
     t = read_thread(cfg, args.reference)
     parent, root = t["parent"], t["root"]
     files = files_of(parent)
+    users = {r["site_user"] for r in t["rounds"].values() if r["site_user"]}
     out = {"ok": True, "reference": parent["ts"], "state": t["state"], "status": t["status"], "site": t["site"],
            "request": {"date": iso(parent["ts"]), "ref": root["ref"], "text": root["body"],
                        "input": file_brief(files[0]) if files else (dict(root["input"], attached=False) if root["input"] else None)},
-           "replies": [{"date": iso(m["ts"]), "from": "you" if m.get("user") == cfg["me"] else "site" if m.get("user") == t["site_user"] else m.get("user") or m.get("bot_id"),
+           "replies": [{"date": iso(m["ts"]), "from": "you" if m.get("user") == cfg["me"] else "site" if m.get("user") in users else m.get("user") or m.get("bot_id"),
                         "kind": m["_kind"], "text": m.get("text") or "", **({"files": [file_brief(f) for f in files_of(m)]} if files_of(m) else {})} for m in t["replies"]]}
     if t["report"]:
-        out["report"] = {"date": iso(t["report"]["ts"]), "text": t["report"].get("text") or "",
-                         "files": [file_brief(f) for f in t["result_files"]], "files_expected": len(t["expected"] or []), "files_pending": t["pending"]}
+        out["report"] = round_json(t["rounds"][None])["report"]
+    later = [round_json(r) for k, r in t["rounds"].items() if k is not None]
+    if later:
+        out["rounds"] = later
+        out["note"] = "each later round answers one of your replies; `download <reference> --round <its reply>` saves that round's files into a folder of its own"
     return out
 
 
 def op_download(cfg, args):
     t = read_thread(cfg, args.reference)
-    if not t["report"]:
-        return {"ok": True, "reference": t["parent"]["ts"], "state": t["state"], "status": t["status"], "saved": [], "pending": [], "failed": []}
-    folder = args.dir or f"guild-result-{t['parent']['ts']}"
+    root_ts = t["parent"]["ts"]
+    want = args.round or "original"
+    rnd = t["rounds"].get(None if want == "original" else want)
+    if rnd is None:
+        raise Problem(f"no round answers the reply {want} (see `thread {root_ts}`: rounds)")
+    if not rnd["report"]:
+        return {"ok": True, "reference": root_ts, "round": want, "state": rnd["state"], "status": rnd["status"], "saved": [], "pending": [], "failed": []}
+    # Each round has its own folder, so an earlier round's download is never overwritten.
+    folder = args.dir or (f"guild-result-{root_ts}" if want == "original" else f"guild-result-{root_ts}-reply-{want}")
     os.makedirs(folder, exist_ok=True)
     saved, failed, used = [], [], set()
-    for f in t["result_files"]:
+    for f in rnd["result_files"]:
         name = os.path.basename((f.get("name") or f["id"]).replace("\\", "/")) or f["id"]
         if name.lower() in used:  # another file with the same name: keep both
             stem, ext = os.path.splitext(name)
@@ -468,9 +524,9 @@ def op_download(cfg, args):
             saved.append({"name": name, "path": os.path.abspath(path), "size": len(data), "sha256": hashlib.sha256(data).hexdigest(), "file_id": f["id"]})
         except (Problem, urllib.error.URLError, OSError) as e:
             failed.append({"name": name, "file_id": f["id"], "error": clean(getattr(e, "reason", e))})
-    have = [(f.get("name") or "") for f in t["result_files"]]
-    pending = [n or "(a file not yet uploaded)" for n in (t["expected"] or []) if n is None or n not in have][: t["pending"]] if t["pending"] else []
-    return {"ok": not failed, "reference": t["parent"]["ts"], "state": t["state"], "status": t["status"], "folder": os.path.abspath(folder),
+    have = [(f.get("name") or "") for f in rnd["result_files"]]
+    pending = [n or "(a file not yet uploaded)" for n in (rnd["expected"] or []) if n is None or n not in have][: rnd["pending"]] if rnd["pending"] else []
+    return {"ok": not failed, "reference": root_ts, "round": want, "state": rnd["state"], "status": rnd["status"], "folder": os.path.abspath(folder),
             "saved": saved, "pending": pending, "failed": failed,
             **({"next": "some files are still being uploaded by the site or could not be fetched: run `download` again shortly"} if pending or failed else {})}
 
@@ -490,8 +546,9 @@ def main():
     p.add_argument("--cursor")
     p = sub.add_parser("thread", help="a request, its replies in order, its status and report")
     p.add_argument("reference")
-    p = sub.add_parser("download", help="save the result files of a request")
+    p = sub.add_parser("download", help="save the result files of a request (one round: the original, or a later one)")
     p.add_argument("reference")
+    p.add_argument("--round", help="the reply a later round answers (see `thread`: rounds); default: the original request")
     p.add_argument("--dir")
     args = ap.parse_args()
     try:

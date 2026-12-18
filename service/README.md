@@ -16,6 +16,7 @@ through the local WFE. Plain Node ≥ 24, no packages: `node service/main.mjs`.
 | `config.mjs` | `AGDEV_SERVICE_DATA/config.json`: site name, channel, intake, page address |
 | `owner.mjs` | host-local command: set, replace or remove the owner's Slack binding (`owner.json`) |
 | `zip.mjs` | one ZIP for a deliverable whose files need their folders |
+| `followup.mjs` | which replies reopen a completed request: the thread's completed deliveries and each requester reply's verdict (one pure function for events, thread reads, recovery and the rollout preview) |
 | `obligations.mjs` | what the owner must do, from the ledger alone: the requests listed to agdev, and whether each request's notice should be active |
 
 ## Environment
@@ -55,6 +56,17 @@ through the local WFE. Plain Node ≥ 24, no packages: `node service/main.mjs`.
   their words, the conductor that carries it out and an acceptance id (`<room>#<message>:r<N>`), beside the frozen
   input. It is never submitted to the intake; `children` holds the work the conversation commissioned, and the
   report is the conductor's.
+- **Follow-up** (guild-reopen p1): the original requester's ordinary reply after a completed delivery is a request
+  row of its own, id `<original id>:<reply ts>` (unique by team, channel, root and reply), with `parent`, `reply_ts`
+  and `prior` — the delivery it follows (site, report, completion ts, files, acknowledgement) as the thread shows it
+  to every site. It has its own revisions (edits of the reply), inputs (the reply's files), `self` participant,
+  approval, submission key (`…:<root>:<reply>`), posts, report, notice and `changed` (an edit or deletion after
+  acceptance). The original keeps its revisions, approvals, run, report, files and terminal state.
+- **Messages** keep the files (`files`, NULL when not known: stored before p1) and metadata (`meta`) they carried, so a
+  delivery's evidence is read from the ledger; when it is not there, only that thread is read again.
+- **Thread reads** (`thread_fetch`): one row per thread queued for reading again (reason, page cursor, tries, next
+  try, result); **gaps** (`gaps`): intervals in which an event may have been missed (disconnected, stopped, an
+  unclean stop from the last heartbeat).
 - **Approvals** (`approvals`): the owner's first approval of a request revision, and the second approval (or
   decline) of a new-project proposal. **Commands** (`commands`): every owner command read from Slack, once per
   message (team, channel, ts), with its outcome. **Prompts** (`prompts`): acceptance prompts and run questions
@@ -96,6 +108,42 @@ through the local WFE. Plain Node ≥ 24, no packages: `node service/main.mjs`.
 - **Following.** Every 30 s: the run's status, the intake's `route.json` (route and why), its delegations
   (children), questions for the person from the intake run or its children (`api/person/requests`), and at the
   end `result.json` (summary, files, bundles, links) or a report file.
+- **Follow-ups** (guild-reopen p1). Every reply of a request's original requester — from the socket, a reconcile
+  read or a thread read — is classified by the same function ([followup.mjs](followup.mjs)): after a completed
+  delivery (a guest's: the report and each promised file, or a text-only report; an ordinary request: the
+  requester's `Received` after a report), not site output, protocol words, a command or another author's. Intent is
+  not guessed; a "thanks" is a decision the owner may pass. The reply's thread is found by an indexed lookup, also
+  for a terminal request; when the stored thread cannot tell (files not kept, or no delivery seen on a request that
+  ended), that one thread is queued and read again (paginated, page progress kept, Retry-After honoured, five tries,
+  failures on the page), applied in Slack order, and the thread classified again. One event never enumerates
+  completed requests. A follow-up is eligible under the original rules (a guest's: this site's bot is in the
+  channel and the root is not addressed elsewhere; addressed: to this site); it then waits for the owner like a new
+  request: page, notice (its own ID), WFE (`<id>`, opening `r<revision>`). No thread prompt and no Slack command.
+  Accept reads the whole thread again (root, delivery, reply, eligibility, files), fetches the original's input and
+  the earlier result's files, freezes them with the reply's own files (`approved_inputs[].origin`: new, original,
+  prior), and posts `Follow-up accepted by <site> (reply <ts>)`; before submitting, the earliest such post naming
+  this reply in the thread wins (open-to-all: each site), a later one posts `Follow-up withdrawn by …`, a site that
+  sees another's acceptance first retires its decision (`taken`). Earlier rounds' acceptances never count. The
+  automatic route submits `followupSubmissionText` (the new words as the request; the original, its input and the
+  earlier result as context); the conversation route works as for any request. The report is `Follow-up report
+  from <site> (reply <ts>): …` with its own files (metadata `followup`); a guest's ends `delivered`, an ordinary
+  one waits for `Received`, which the thread associates with the latest unacknowledged report of that site,
+  follow-ups included. A pending reply's edit is a new revision (the old opening is refused), a deletion
+  withdraws it, a change after acceptance is flagged (`changed`) and notified; the accepted snapshot stays.
+- **What is read on a schedule.** History cursors for new roots and the threads of active work, grouped by root, as
+  before. A completed thread, and a follow-up waiting only for the owner, is never read on a schedule (zero calls
+  however long the history); start and reconnect drain stored events and threads already queued, nothing more.
+- **Coverage and recovery.** Disconnections and stops are kept as gaps and shown under *Coverage and recovery* on
+  the list page. A reply posted to a completed thread while no event reached this site is not found until the thread
+  is named: `GET /recover?link=<Slack link>` previews (reads that thread only, writes nothing), `POST /recover`
+  applies through the queue and the same classifier (an unknown root is recorded, without a decision when another
+  site already took it); repeating it opens nothing twice. At the first start with p1 the ledger's own kept
+  replies are previewed once (`meta` `fu_migration`, resumable): nothing is opened from that list. P2 covers
+  recovering missed events from other observers.
+- **Pausing.** `followupClaims: false` in `config.json` (read at start) refuses accepting follow-ups; their decisions,
+  the ledger and recovery stay as they are.
+- **Slack calls** are counted by purpose (live, startup, reconnect, reconcile:history, reconcile:active,
+  thread:<reason>, recover, the periodic passes), retries and pages apart: `GET /api/coverage`.
 - **Owner commands.** Accepted only from the bound Slack member, original and unedited, in the guild channel,
   in the request's thread, opening with this bot's mention, posted after the binding and after the prompt it
   answers. Answers go to WFE as `question.answer` with `ifOpen` and the receipt
@@ -135,6 +183,10 @@ through the local WFE. Plain Node ≥ 24, no packages: `node service/main.mjs`.
 | `POST /api/requests/<id>/answer {prompt, text?, decision?: approve\|decline}` | answer a run's question; approve or decline a new-project proposal |
 | `POST /api/requests/<id>/select {pkey\|site}` / `close` / `ack {report, text?}` / `changes {report, text}` | the requester's actions on this site's request |
 | `POST /api/requests/<id>/confirm {ts, as: selection\|acknowledgement\|changes, report?}` | read a plain-language reply as one of those |
+| `GET /recover?link=…` (or `channel`, `ts`), `GET /api/recover` | recovery preview of one named thread (read-only) |
+| `POST /recover`, `POST /api/recover {link \| channel, ts}` | recover it: read again through the queue, classify, open what is still pending |
+| `GET /api/coverage` | gaps, thread reads, deliveries not applied, the rollout preview, Slack calls by purpose |
+| `POST /api/requests/<id>/followup {text}` | this site, as the requester, writes a follow-up in its own request's thread |
 | `POST /posts/<key>/files/<n>/retry` | send a pending report file again |
 | `GET /health` | up, with the Slack connection, intake and owner binding |
 | `GET /api/person-requests` | the owner's requests in agdev's provider contract (`agdev.person-requests.v1`; project.yaml `requests`), read by WFE's collector into 対応待ち (below) |
@@ -144,12 +196,14 @@ A JSON body (`content-type: application/json`) gets JSON back; a form gets a red
 
 ## What reaches the owner (ensure_notification p3)
 
-`obligations.mjs` reads only this ledger (never WFE's aggregate: the service consumes WFE's questions, so that would
+`obligations.mjs` reads only this ledger, and only the requests that may need the owner (`ledger.attention()`:
+open decisions, active work, open prompts, unacknowledged reports, active notices), never the whole history (never WFE's aggregate: the service consumes WFE's questions, so that would
 loop). The owner is needed for, and WFE's 対応待ち lists:
 
 | What | Why the owner | ID / opening |
 | --- | --- | --- |
 | Accept or pass an incoming request this site may take (not the owner's own post; still open; this site's part `candidate` or `changes-requested`) | the owner's instruction (agguild p1): nothing is taken automatically; each request is shown and starts only on explicit approval | the request; `r<revision>` (`.ch<ts>` after changes): an edit is a new opening, and accept checks the revision, recruitment, a guest's taker and the post again |
+| Accept or pass a follow-up this site may take (the requester replied after a completed delivery) | a reply after delivery is new work: nothing starts without the owner's decision | `<request>:<reply ts>`; `r<revision>` of the reply |
 | Received or changes on another site's report on the owner's request | only the requester judges the result; the reporting site waits | `<request>/report/<ts>` |
 | A question or new-project proposal from the run on an accepted request | the run's own question (`alias`: WFE lists it once, with this page as its specialized action; a proposal is the second approval) | `<request>/prompt/<n>` |
 
@@ -159,7 +213,8 @@ the owner's own post seen as incoming, anything taken, closed, withdrawn or addr
 **Notices** (signaller, aghangout's お知らせ) are information and cover the optional cases too. Each post records the
 revision signaller returns; a withdrawal names it, so a retry of an older withdrawal never takes down a newer post.
 Only signaller's `404 notice-absent` counts as gone. An acknowledgement or changes typed in the thread withdraw the
-notice as the page's do. The repair (`reconcileNotices`, 20 s after start and every 15 minutes) compares every
-request's notice with `noticeWanted` and withdraws, at the revision just read, only what the facts say is over; a
+notice as the page's do. The repair (`reconcileNotices`, 20 s after start and every 15 minutes) compares the notice of
+each request that may need the owner, and of each request whose notice signaller still holds (not the whole
+history), with `noticeWanted` and withdraws, at the revision just read, only what the facts say is over; a
 missing notice is reported, never re-posted. It never posts to Slack, decides or changes a request.
 `by` is the installation's person (from WFE's service directory) unless given.

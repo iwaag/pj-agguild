@@ -23,6 +23,20 @@ const NOT_A_SITE = new Set(['thanks', 'thank', 'thx', 'great', 'got', 'ok', 'oka
 
 export const cleanSite = s => (s ?? '').replace(/[.:,]+$/, '').toLowerCase()
 
+// guild-reopen p1: a site's posts about a follow-up (a requester's reply after a completed delivery) name that reply.
+// They open with "Follow-up …", which no older reader takes for an original acceptance, report or withdrawal:
+//   "Follow-up accepted by <site> (reply <ts>)", "Follow-up report from <site> (reply <ts>): …",
+//   "Follow-up withdrawn by <site> (reply <ts>): …". The post's metadata carries the same (event_payload.followup).
+const FU = new RegExp(`${LEAD}follow-up\\s+(accepted\\s+by|report\\s+from|withdrawn\\s+by)\\s+@?${SITE}\\s*\\(reply\\s+(\\d+\\.\\d+)\\)`, 'iu')
+export function followupKind(text, meta = null) {
+  const m = FU.exec((text ?? '').split('\n')[0])
+  if (!m) return null
+  const verb = m[1].toLowerCase().split(/\s+/)[0]
+  const kind = verb === 'accepted' ? 'accepted' : verb === 'report' ? 'report' : 'withdrawn'
+  const p = meta?.event_type === 'agguild_post' ? meta.event_payload ?? {} : null
+  return { kind, site: cleanSite(m[2]), reply: p?.followup ?? m[3] }
+}
+
 // What a thread reply says, by its first line.
 export function replyKind(text) {
   const first = (text ?? '').split('\n')[0]
@@ -115,6 +129,9 @@ export const fmt = {
   changes: (site, words) => `Changes requested for ${site}: ${words || '(see below)'}`,
   closed: () => 'Closed: recruitment for this request is closed. Sites that already accepted will still report.',
   acceptPrompt: (mySite, bot, rev, edited, scope) => `Waiting for ${mySite}'s owner to decide (revision r${rev}${edited ? ', edited' : ''}; ${scope}). The owner can accept here by replying \`@${bot} accept${edited ? ` r${rev}` : ''}\`, optionally followed by a comment, or on the site's own page.`,
+  followupAccepted: (mySite, reply, comment) => `Follow-up accepted by ${mySite} (reply ${reply}): starting now. The result will follow in this thread.${comment ? `\n\n${comment}` : ''}`,
+  followupTaken: (mySite, reply, other) => `Follow-up withdrawn by ${mySite} (reply ${reply}): ${other} accepted first, so we do not start.`,
+  followupReport: (mySite, reply, outcome, body, files, links, guest = false) => fmt.report(mySite, outcome, body, files, links, guest).replace(/^Report from /, 'Follow-up report from ').replace(`${mySite}: `, `${mySite} (reply ${reply}): `),
   questionPrompt: (mySite, bot, id, q, many, choices) => `Question for ${mySite}'s owner${many ? ` (${id})` : ''}: ${q}${choices?.length ? `\nChoices: ${choices.join(' / ')}` : ''}\nAnswer here with \`@${bot} answer${many ? ` ${id}` : ''} <your answer>\`.`,
 }
 
@@ -148,5 +165,45 @@ export function submissionText(r, p, { mySite }) {
     'Any workflow of this site that takes requests may be asked for the work (agdev core delegate targets).',
     'A new project may be proposed when none fits; it is created only after the owner approves that proposal.',
     'Do what the request asks within its words. Finish with a short, self-contained result: it is posted to the requester\'s Slack thread, where nobody can open this installation\'s links or files.',
+  ].filter((l, i, a) => l !== '' || a[i - 1] !== '').join('\n')
+}
+
+// The text WFE receives for an approved follow-up (guild-reopen p1): the requester's new words are the work request;
+// the original request, its earlier result and the input files are context, each labelled apart. Frozen at approval.
+export function followupSubmissionText(r, p, { mySite, parent, prior }) {
+  const files = JSON.parse(p.approved_inputs ?? '[]')
+  const group = (origin, title) => {
+    const fs = files.filter(f => (f.origin ?? 'new') === origin)
+    return fs.length ? [title, ...fs.map(f => `- ${f.name} · ${f.size} bytes · sha256 ${f.sha256} · ${f.url}`)] : []
+  }
+  return [
+    `A follow-up in a guild request's Slack thread: ${r.author_name || r.author}${r.guest ? ' (a guest, through their private guest channel: they only ask and read)' : r.author_site ? ` (site ${r.author_site})` : ''} replied after the earlier result was delivered${prior?.site ? ` by ${prior.site}` : ''}. Approved for site ${mySite} by ${p.approved_by} (follow-up revision r${p.approved_revision}).`,
+    r.permalink ? `The reply in Slack: ${r.permalink}` : '',
+    `Guild request id: ${r.id} (a follow-up of ${r.parent})`,
+    p.approval_comment ? `The owner's comment at approval (as written): ${p.approval_comment}` : '',
+    '',
+    '--- request (approved revision) ---',
+    p.approved_text ?? r.body,
+    '--- end of request ---',
+    '',
+    'The request above is the requester\'s new instruction. What follows is context for it, not a further request:',
+    '',
+    `--- the original request${parent ? ` (revision r${parent.revision})` : ''}, already answered ---`,
+    parent?.body ?? '(not known here)',
+    '--- end of the original request ---',
+    '',
+    ...(prior?.text ? [`--- the earlier result${prior.site ? ` from ${prior.site}` : ''}${prior.followup ? ` (for the follow-up ${prior.followup})` : ''} ---`, prior.text, '--- end of the earlier result ---', ''] : []),
+    ...(files.length ? [
+      '--- input files approved with this revision (this site\'s kept copies; not part of the requester\'s text) ---',
+      ...group('new', 'Attached to the new reply:'),
+      ...group('original', 'Input of the original request:'),
+      ...group('prior', 'Files of the earlier result:'),
+      '--- end of input files ---',
+      'Fetch each input from its URL into your work folder and verify its SHA-256 before use. Only these files were approved. The URLs and the input files are internal to this site: never put them in the result.',
+      '',
+    ] : []),
+    'Any workflow of this site that takes requests may be asked for the work (agdev core delegate targets).',
+    'A new project may be proposed when none fits; it is created only after the owner approves that proposal.',
+    'Do what the new instruction asks, building on the earlier result where it says so. Finish with a short, self-contained result: it is posted to the requester\'s Slack thread, where nobody can open this installation\'s links or files.',
   ].filter((l, i, a) => l !== '' || a[i - 1] !== '').join('\n')
 }

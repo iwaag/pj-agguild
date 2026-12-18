@@ -31,7 +31,19 @@ const findUrl = async () => {
   if (url !== config.get().publicUrl) { config.save({ publicUrl: url }); log(`page address: ${url}`) }
 }
 
-const every = (ms, what, fn) => { const tick = async () => { try { await fn() } catch (e) { log(`${what}: ${e.message}`) } setTimeout(tick, ms) }; setTimeout(tick, ms) }
+const every = (ms, what, fn) => { const tick = async () => { try { await slack.as(what, fn) } catch (e) { log(`${what}: ${e.message}`) } setTimeout(tick, ms) }; setTimeout(tick, ms) }
+
+// Coverage (guild-reopen p1, for p2): every interval in which a socket event may have been missed is kept — a stop
+// (clean or not, from the last heartbeat) and every disconnection. The page shows them with the targeted recovery.
+{
+  const alive = ledger.get('alive'), clean = ledger.get('clean_stop')
+  ledger.closeGap(alive ?? undefined)
+  if (alive) { ledger.openGap(clean && clean >= alive ? 'stopped' : 'unclean stop', clean && clean >= alive ? clean : alive, clean && clean >= alive ? 'the service was stopped' : 'the service ended without a clean stop (from its last heartbeat)'); ledger.set('clean_stop', '') }
+  else ledger.openGap('tracking started', new Date().toISOString(), 'coverage is recorded from this start on; earlier intervals are not known')
+  ledger.set('alive', new Date().toISOString())
+  setInterval(() => ledger.set('alive', new Date().toISOString()), 60_000).unref()
+  for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { try { ledger.set('clean_stop', new Date().toISOString()) } finally { process.exit(0) } })
+}
 
 for (;;) {
   try { await engine.start(); break }
@@ -40,14 +52,17 @@ for (;;) {
 await engine.refreshGuestChannels().catch(e => log(`guest channels: ${e.message}`))
 log(`Slack: ${engine.me.teamName} as <@${engine.me.user}>; site ${config.get().site ?? '(not set)'}; channel ${config.get().channel ?? '(not set)'}`)
 await findUrl()
-await engine.drain() // deliveries stored before a restart
+await slack.as('startup', () => engine.drain()) // deliveries stored before a restart
+await slack.as('startup', () => engine.fetchThreads()) // follow-up recovery already queued (never all terminal threads)
+try { const m = engine.migrationPreview(); if (m.candidates?.length) log(`follow-up rollout preview: ${m.candidates.length} locally kept repl(ies) to check (page: Coverage)`) } catch (e) { log(`follow-up preview: ${e.message}`) }
 
 slack.connect({
-  onEnvelope: env => engine.envelope(env),
+  onEnvelope: env => slack.as('live', () => engine.envelope(env)),
   onState: (s, detail) => {
     engine.state.socket = s; engine.state.detail = detail
     log(`socket: ${s} ${detail}`)
-    if (s === 'connected') engine.reconcile().catch(e => log(`reconcile: ${e.message}`))
+    if (s === 'connected') { ledger.closeGap(); slack.as('reconnect', () => engine.reconcile()).catch(e => log(`reconcile: ${e.message}`)) }
+    else ledger.openGap('disconnected', new Date().toISOString(), `${s}${detail ? `: ${detail}` : ''}`)
   },
 })
 
@@ -57,6 +72,7 @@ every(30_000, 'questions', () => engine.questions())
 every(60_000, 'prompts', () => engine.prompts())
 every(90_000, 'files', () => engine.fetchFiles())
 every(10 * 60_000, 'reconcile', () => engine.reconcile())
+every(60_000, 'retries', async () => { await engine.drain(); await engine.fetchThreads() }) // local unless a thread is queued
 every(15 * 60_000, 'address', findUrl)
 // ensure_notification p3: notices follow the ledger's facts, also after a restart (withdrawals only; see reconcileNotices)
 const repairNotices = async () => { const r = await engine.reconcileNotices({ apply: true }); for (const d of r.applied) if (d.result && d.result !== 'recorded') log(`notice ${d.notice}: ${d.change} → ${d.result}`) }

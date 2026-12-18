@@ -1,27 +1,41 @@
 // Slack: the Web API (form-encoded calls with the bot token) and a Socket Mode connection (the app token).
 // No SDK: Node's fetch and WebSocket are enough, so the service starts from a plain checkout.
 
+import { AsyncLocalStorage } from 'node:async_hooks'
+
 const API = 'https://slack.com/api/'
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 
 export class SlackError extends Error {
-  constructor(method, error, detail) { super(`${method}: ${error}${detail ? ` (${detail})` : ''}`); this.slack = error }
+  constructor(method, error, detail, retryAfter = null) { super(`${method}: ${error}${detail ? ` (${detail})` : ''}`); this.slack = error; this.retryAfter = retryAfter }
 }
 
 export class Slack {
   constructor({ botToken, appToken, log }) { this.botToken = botToken; this.appToken = appToken; this.log = log }
 
-  async call(method, args = {}, { token = this.botToken, timeoutMs = 20_000 } = {}) {
+  // Call counters by purpose (guild-reopen p1): what each kind of traffic costs — live events, active work, history
+  // cursors, thread reads by reason, recovery — with retries and pages counted apart. In memory since the start.
+  ctx = new AsyncLocalStorage()
+  counts = new Map()
+  since = new Date().toISOString()
+  as(purpose, fn) { return this.ctx.run(purpose, fn) }
+  count(what) { this.counts.set(what, (this.counts.get(what) ?? 0) + 1) }
+  calls() { return { since: this.since, counts: Object.fromEntries([...this.counts].sort()) } }
+
+  async call(method, args = {}, { token = this.botToken, timeoutMs = 20_000, purpose } = {}) {
+    const why = purpose ?? this.ctx.getStore() ?? 'other'
     const body = new URLSearchParams()
     for (const [k, v] of Object.entries(args)) if (v !== undefined && v !== null) body.set(k, typeof v === 'object' ? JSON.stringify(v) : String(v))
     for (let attempt = 0; ; attempt++) {
+      this.count(`${why} ${method}${attempt ? ' (retry)' : args.cursor ? ' (page)' : ''}`)
       const r = await fetch(API + method, {
         method: 'POST', body, signal: AbortSignal.timeout(timeoutMs),
         headers: { authorization: `Bearer ${token}`, 'content-type': 'application/x-www-form-urlencoded' },
       })
-      if (r.status === 429 && attempt < 5) { await sleep((Number(r.headers.get('retry-after')) || 5) * 1000); continue }
-      const j = await r.json().catch(() => ({ ok: false, error: `http ${r.status}` }))
-      if (!j.ok) throw new SlackError(method, j.error ?? `http ${r.status}`, j.needed ? `needs ${j.needed}` : '')
+      const after = Number(r.headers.get('retry-after')) || 5
+      if (r.status === 429 && attempt < 5) { await sleep(after * 1000); continue }
+      const j = await r.json().catch(() => ({ ok: false, error: r.status === 429 ? 'ratelimited' : `http ${r.status}` }))
+      if (!j.ok) throw new SlackError(method, j.error ?? `http ${r.status}`, j.needed ? `needs ${j.needed}` : '', r.status === 429 ? after : null)
       return j
     }
   }
