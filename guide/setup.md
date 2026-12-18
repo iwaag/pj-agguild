@@ -11,7 +11,7 @@ to any other site.
 
 | What | Repository | Revision (short, with the full id: commands need the full one) |
 | --- | --- | --- |
-| agdev core and installer | https://github.com/iwaag/agdev | `8485fbd` (`8485fbddb91411e4b6f2361daf78547c30dafc3b`) |
+| agdev core and installer | https://github.com/iwaag/agdev | `3ec4126` (`3ec4126a792c31c5305f720f520959275b861341`) |
 | summoner (the installer's bootstrap pin; it has `create`, which the guild intake uses for a new project) | https://github.com/iwaag/pj-summoner | `a4f65af` (`a4f65af3a49aedf6f076d83ceffee68d494b9787`) |
 | editor page (agdevgui, installed by step 2) | https://github.com/iwaag/pj-agdevgui | `cae2f6f` (`cae2f6f7ca830ed18012632c4f3a82cd132380ec`) |
 | public catalog (projects, pins and the fragment `confirm`) | https://github.com/iwaag/mycatalog | `d59c83d` (`d59c83dc22607229bfc84acac7addf845597d246`) |
@@ -21,16 +21,16 @@ to any other site.
 | recovery and coordination (required) | https://github.com/iwaag/pj-warden | `b58af35` (`b58af35db688df888a1dcf224419a33f8edb6888`) |
 | guild participant (this project) | https://github.com/iwaag/pj-agguild | `f0557bc` (`f0557bcc883b86a5aa6cf3ec64b55dd670ade993`; the catalog's pin; this guide may be newer) |
 
-**Short ids.** Core `8485fbd` accepts an abbreviated commit (7 to 39 hex) in `summon acquire` and expands it against the fetched repository (refused if it names no commit or several). Core `3358dad` and older accept only a full 40-hex id: expand a short one with `git rev-parse <short>^{commit}` in a clone that has fetched the repository (not with the GitHub API: unauthenticated calls are rate-limited). A plan's `commit` stays a full id on every core. This guide's commands use full ids, so they work on both.
+**Short ids.** Core `8485fbd` or newer accepts an abbreviated commit (7 to 39 hex) in `summon acquire` and expands it against the fetched repository (refused if it names no commit or several). Core `3358dad` and older accept only a full 40-hex id: expand a short one with `git rev-parse <short>^{commit}` in a clone that has fetched the repository (not with the GitHub API: unauthenticated calls are rate-limited). A plan's `commit` stays a full id on every core. This guide's commands use full ids, so they work on both.
 
 **What only an older core needs.** Read from the core's change `3358dad..8485fbd` (one commit, 4 files); not run on a site:
 
-| Workaround in this guide | Core `3358dad` or older | Core `8485fbd` |
+| Workaround in this guide | Core `3358dad` or older | Core `8485fbd` or newer |
 | --- | --- | --- |
 | expand a short id by hand (above) | needed | `acquire` does it |
 | manual page redeploy (step 3 of the update) | needed after your own `acquire` | `summon apply` redeploys a page whose checkout moved since its last recorded deployment (see step 3 for limits) |
 | by-hand merge when `acquire` says `diverged` | needed | still needed, or `follow --merge`; now documented in the core's `summon.md` |
-| `activate` exit 1 with `bin/wfe` | from an old *installed* `agdevctl`, whichever release it activates | same cause; the new release's own tool is not affected |
+| `activate` exit 1 with `bin/wfe`, then `services-config --restart` (step 1 of the update) | from an old *installed* `agdevctl`, whichever release it activates; the executor's settings keep `bin/wfe` | same cause; the new release's own tool is not affected |
 
 A newer head of any of these should also work. If something is missing at these revisions, tell the guild in
 the channel or tell the person who invited you.
@@ -47,7 +47,7 @@ the channel or tell the person who invited you.
 
 ## 1. Install agdev from GitHub
 
-Follow [the core's install guide](https://github.com/iwaag/agdev/blob/8485fbddb91411e4b6f2361daf78547c30dafc3b/docs/install.md#from-github-on-a-new-linux-host)
+Follow [the core's install guide](https://github.com/iwaag/agdev/blob/3ec4126a792c31c5305f720f520959275b861341/docs/install.md#from-github-on-a-new-linux-host)
 up to and including `bootstrap-projects`. That covers host preparation, `instance.toml`, the `agdevctl`
 steps, the model login as the core account, and the summoner's arrival.
 
@@ -60,11 +60,11 @@ The commands below use two shorthands from that guide, with your root in place o
 
 ```sh
 A="sudo /srv/agdev/config/install/agdevctl --config /srv/agdev/config/instance.toml"
-W="sudo -u agdev-exec /srv/agdev/data/area/bin/agdev core"   # core 3358dad or newer; written for 8485fbd
+W="sudo -u agdev-exec /srv/agdev/data/area/bin/agdev core"   # core 3358dad or newer; written for 3ec4126
 # W="sudo -u agdev-exec /srv/agdev/data/area/bin/wfe"          # core 460e423 or older: no `agdev core` exists yet
 ```
 
-Everything below is written with `$W` for the core `8485fbd` of the table. A site that has not updated its core uses the second line and the same arguments. The core account cannot read your home folder: put files it needs in `/tmp`.
+Everything below is written with `$W` for the core `3ec4126` of the table. A site that has not updated its core uses the second line and the same arguments. The core account cannot read your home folder: put files it needs in `/tmp`.
 
 ## 2. Summon the projects from iwaag's catalog
 
@@ -185,7 +185,7 @@ is in Slack: your profile → ⋮ → *Copy member ID*. The workspace ID is on t
 
 ```sh
 # As the core account, with node (the folder `[tools] node` in instance.toml names) and `agdev` (in `/srv/agdev/data/area/bin`) on its PATH.
-# The tool finds the service's data folder through `agdev core services`, so no `--data` is needed (core 3358dad or newer; written for 8485fbd).
+# The tool finds the service's data folder through `agdev core services`, so no `--data` is needed (core 3358dad or newer; written for 3ec4126).
 G="sudo -u agdev-exec env PATH=/opt/agdev-tools/node-v24.22.2/bin:/srv/agdev/data/area/bin:/usr/bin:/bin"
 O=/srv/agdev/data/area/.local/services/host/agguild/source/service/owner.mjs   # in the service's checkout
 $G node $O set --team T… --user U… --person <you>    # <you>: the installation's person, as in step 2
@@ -262,25 +262,44 @@ Do the steps in order. Every revision in a command is the full 40-hex id from th
 1. **Core, first when the projects need it.** Agdevgui `cae2f6f` re-vendors a contract from the newer core, and the
    current agdevgui and aghangout pages assume core `3358dad` or newer; update the core before them. A site on core `460e423`
    or older can update only agguild, ponderer and summoner first (nothing there needs the newer core that we know of,
-   unverified), but not the pages. Skip this step if `$A status` already shows release `8485fbd`.
+   unverified), but not the pages. Skip this step if `$A status` already shows release `3ec4126`.
 
-   Merge the public core into your site's copy and push it to your Gitea, as in step 2 below with `<project>` = `agdev` (core: `https://github.com/iwaag/agdev` at `8485fbddb91411e4b6f2361daf78547c30dafc3b`),
+   Merge the public core into your site's copy and push it to your Gitea, as in step 2 below with `<project>` = `agdev` (core: `https://github.com/iwaag/agdev` at `3ec4126a792c31c5305f720f520959275b861341`),
    then:
 
    ```sh
-   $A activate 8485fbddb91411e4b6f2361daf78547c30dafc3b     # builds, selects and restarts; takes minutes; no run may be open
-   $A status                                                 # every service running, release 8485fbd
+   $A activate 3ec4126a792c31c5305f720f520959275b861341     # builds, selects and restarts; takes minutes; no run may be open
+   $A status                                                 # every service running, release 3ec4126
    ```
 
    **Known when updating from an older core:** `activate` can end with exit code 1 and
    `FileNotFoundError: …/data/area/bin/wfe`. The cause is the *installed* `agdevctl` your site ran, one from before the
    launcher rename (it checks health through `<area>/bin/wfe`), running against the new release, which no longer has that
    launcher. It is not the new release's own installer: that one never calls `bin/wfe`, and the activation has already
-   put the new `agdevctl` in `config/install/`. The release is already selected and the services are started by then;
-   only the health report was skipped (the core's install guide, *Taking a newer core*, says the same). A site whose
-   installed `agdevctl` is already new does not meet it. Check by hand (use `config/install/agdevctl --config
-   config/instance.toml status` for the new tool): `$A status` shows all running and release `8485fbd`, `$W services` shows no failed service,
-   and `sudo -u agdev-exec /srv/agdev/data/area/bin/agdev core --help` answers. If one of those fails, roll back.
+   put the new `agdevctl` in `config/install/`. The release is already selected and the services are started by then,
+   but **more than the health report was skipped**: the executor's and the Observer's settings
+   (`data/state/agautolab/wfexec.toml`, `data/state/agobserver/workflow.toml`) are written by `agdevctl services-config`, which
+   `activate` did not run, so on a site that came from core `460e423` or older they still say
+   `wfe = ["/srv/agdev/data/area/bin/wfe"]`. The new release has no `bin/wfe`, so every executor tick fails, the node goes
+   silent and step 2's check cannot pass (seen on a test site updating from `460e423`; core `3ec4126` falls back to
+   `bin/agdev core` when `bin/wfe` is missing, and its install guide's *Taking a newer core* names `services-config --restart`). A site whose installed `agdevctl`
+   is already new does not meet this.
+
+   Do this after the exit 1, with the **new** tool (`config/install/agdevctl`; the old `$A` points at the same path
+   and is replaced by now, but name it in full to be sure):
+
+   ```sh
+   N="sudo /srv/agdev/config/install/agdevctl --config /srv/agdev/config/instance.toml"
+   $N services-config --restart      # rewrites both settings files and restarts the executor and the Observer
+   sudo grep -n bin/wfe /srv/agdev/data/state/agautolab/wfexec.toml /srv/agdev/data/state/agobserver/workflow.toml   # prints nothing
+   ```
+
+   **Check by hand** (the new tool for status: `$N status`): `$N status` shows all running and release `3ec4126`;
+   `sudo -u agdev-exec /srv/agdev/data/area/bin/agdev core --help` answers; `$W services` shows no failed service; the
+   `grep` above prints nothing; and the executor's ticks succeed again: its journal (`journalctl`, the executor unit named
+   in `$N status`) shows new ticks without `No such file … bin/wfe`, and `$W services --project agguild` does not say `node-silent`.
+   If one of those fails, roll back. We have not run `services-config --restart` on a site; the command is the one the
+   test-site finding names, and its flags are as `agdevctl services-config --help` says on your release.
    **Roll back:** `$A activate <full id of the previous release>` (the id `$A status` showed before). From now on `$W` is the `agdev core` form.
 2. **Projects.** Bring agguild, ponderer and summoner (and aghangout, agdevgui and the others, if you want them
    current; see step 4) to the revisions above. Each moves your site's copy forward (fast-forward only; your history is kept):
@@ -321,7 +340,7 @@ Do the steps in order. Every revision in a command is the full 40-hex id from th
    **Check:** `$W services --project agguild` shows the new commit; `$W workflows ponderer` lists `guild-intake`
    as ready; `$W workflows summoner` lists `create`.
 3. **Pages (agdevgui, aghangout).**
-   **On core `8485fbd`:** `summon apply` also redeploys a page when the project's checkout is at a different commit than
+   **On core `8485fbd` or newer:** `summon apply` also redeploys a page when the project's checkout is at a different commit than
    its last recorded successful deployment (a deployment recorded by an older core has no commit and is repeated once).
    So after your own `acquire`, run `$W summon apply --dry-run`; it should list `deploy` for the page, then
    `$W summon apply`. If the dry run says nothing would change, or the page is still old, use the manual steps below.
